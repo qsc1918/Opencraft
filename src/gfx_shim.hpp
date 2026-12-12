@@ -53,8 +53,7 @@ void gfxCmdSetViewport(VkCommandBuffer, uint32_t, uint32_t, const VkViewport*);
 void gfxCmdSetScissor(VkCommandBuffer, uint32_t, uint32_t, const VkRect2D*);
 void gfxCmdBindPipeline(VkCommandBuffer, VkPipelineBindPoint, VkPipeline);
 void gfxCmdBindDescriptorSets(VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout,
-                              uint32_t, uint32_t, const VkDescriptorSet*, uint32_t, const uint32_t*);
-void gfxCmdBindVertexBuffers(VkCommandBuffer, uint32_t, uint32_t, const VkBuffer*, const VkDeviceSize*);
+                              uint32_t, uint32_t, const VkDescriptorSet*, uint32_t, const uint32_t*);void gfxCmdBindVertexBuffers(VkCommandBuffer, uint32_t, uint32_t, const VkBuffer*, const VkDeviceSize*);
 void gfxCmdBindIndexBuffer(VkCommandBuffer, VkBuffer, VkDeviceSize, VkIndexType);
 void gfxCmdPushConstants(VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags, uint32_t, uint32_t, const void*);
 void gfxCmdDraw(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t);
@@ -134,6 +133,10 @@ VkResult gfxQueueWaitIdle(VkQueue);
 VkResult gfxWaitForFences(VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t);
 void gfxDeviceWaitIdle(VkDevice);
 void gfxGetPhysicalDeviceFeatures(VkPhysicalDevice, VkPhysicalDeviceFeatures*);
+// UI 显示空间段：GL 档就是临时关掉 GL_FRAMEBUFFER_SRGB，画完再开回来。
+bool gfxUISpaceActive();
+bool gfxUISpaceBegin(VkCtx&);
+void gfxUISpaceEnd(VkCtx&);
 namespace gfxutil {
 std::vector<char> readFile(const std::string& path);
 bool createBuffer(VkCtx& ctx, VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags props, Buffer2& out);

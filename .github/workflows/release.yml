@@ -36,7 +36,11 @@ jobs:
       - name: Checkout
         # 用默认行为：推 tag 时 checkout 该 tag，手动跑时 checkout 界面上选的那个 ref。
         # 不再受 tag_name 影响——tag_name 只决定“发布到哪个 tag 名”。
+        # lfs 必须为 true：third_party/angle 下的 dll/so 由 LFS 管理，不开的话
+        # checkout 出来的是一百多字节的指针文本，打出来的包里全是坏 dll。
         uses: actions/checkout@v4
+        with:
+          lfs: true
 
       - name: Setup MSVC
         uses: ilammy/msvc-dev-cmd@v1
@@ -61,6 +65,26 @@ jobs:
           cl 2>&1 | Select-Object -First 2
           Write-Host "VULKAN_SDK = $env:VULKAN_SDK"
           glslc --version
+
+      # 第三方运行库由 LFS 管理。checkout 时若漏了 lfs: true，拿到的是几十字节的
+      # "version https://git-lfs.github.com/spec/v1" 指针文本，打出来的包会在
+      # 客户机上加载 DLL 失败，而且构建阶段不会报错，所以这里提前拦。
+      - name: Verify third-party binaries are real
+        shell: pwsh
+        run: |
+          $bad = @()
+          Get-ChildItem third_party -Recurse -File -Include *.dll,*.so,*.so.* | ForEach-Object {
+            $head = [IO.File]::ReadAllText($_.FullName, [Text.Encoding]::ASCII).Substring(0,
+                      [Math]::Min(80, $_.Length))
+            if ($head -match 'git-lfs|git-lfs\.github\.com') {
+              $bad += $_.FullName
+            }
+          }
+          if ($bad.Count -gt 0) {
+            $bad | ForEach-Object { Write-Host "LFS 指针文件: $_" }
+            throw "third_party 里有 $($bad.Count) 个文件是 LFS 指针而不是真实二进制，检查 checkout 的 lfs 设置。"
+          }
+          Write-Host "third_party 二进制校验通过。"
 
       # 仓库里没有 assets/（贴图按 Mojang EULA 不入库，由玩家用 extract_assets.exe
       # 从自己的 Minecraft 提取）。CMakeLists 已经能在 assets 缺失时正常构建，

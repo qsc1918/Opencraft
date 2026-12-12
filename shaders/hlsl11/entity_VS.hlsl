@@ -1,27 +1,31 @@
-cbuffer VSUbo : register(b0) { float4 viewProjRows[4]; float4 camPos; float4 fogParams; float4 misc; };
-cbuffer Tiles : register(b1) { float4 tileRect[128]; };
-cbuffer Pc : register(b2) { float4 pcOrigin; };
-struct VSIn { float4 inPos : POSITION; float4 inMeta : TEXCOORD0; };
+cbuffer Ubo : register(b0) {
+    float4x4 viewProj;
+    float4 camPos;
+    float4 fogParams;
+    float4 misc;
+    float4 day;
+    float4 texSharp;
+    float4 tileRect[128];
+};
+cbuffer Pc : register(b1) { float4 pcOrigin; };
+struct VSIn { int4 inPos : POSITION; uint4 inMeta : TEXCOORD0; };
+// SV_Position 放最后：D3D 把位置落在 o0，插值量按声明顺序紧跟其后；
+// 若位置写在最前，VS 的 TEXCOORD1 落在 o1 而 PS 的 TEXCOORD1 落在 v0，会整体错位一位。
 struct VSOut {
+    float4 params : TEXCOORD0;
+    float4 extra : TEXCOORD1;
     float4 pos : SV_Position;
-    float4 params : TEXCOORD1;
-    float4 rect : TEXCOORD2;
-    float wrap : TEXCOORD3;
 };
 VSOut VSMain(VSIn input) {
     VSOut o;
     float3 p = float3(input.inPos.xyz) / 1.0;
     float3 wp = p + pcOrigin.xyz;
-    float4x4 viewProj = transpose(float4x4(viewProjRows[0], viewProjRows[1], viewProjRows[2], viewProjRows[3]));
     o.pos = mul(viewProj, float4(wp, 1.0));
-    uint tex = (uint)input.inMeta.z;
-    float2 tileUV = input.inMeta.xy / 256.0;
-    float4 r = tileRect[tex];
-    float2 px = r.xy + tileUV * r.zw;
-    o.rect = r;
-    o.wrap = 0.0;
-    o.params = float4(px / float2(misc.y, misc.z),
-                      pow(input.inMeta.w / 255.0, 2.2),
-                      length(wp - camPos.xyz));
+    // Mat4::perspective 的 m[5] = -f 是给 Vulkan 的 y 朝下做补偿的（GL 档靠
+    // gl_Position.y 取反抵消），D3D 的 NDC 本来就是 y 朝上，这里再翻一次。
+    o.pos.y = -o.pos.y;
+    o.params = float4((float)input.inMeta.x, (float)input.inMeta.y,
+                      (float)input.inMeta.z, (float)input.inMeta.w);
+    o.extra = float4(length(wp - camPos.xyz), 0.0, 0.0, 0.0);
     return o;
 }

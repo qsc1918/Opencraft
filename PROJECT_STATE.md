@@ -62,10 +62,70 @@ Opencraft 是一个 C++20 写的单进程体素沙盒游戏，自带手写 Vulka
 
 ### 未完成 / 已知差距
 
-- **独立 D3D 后端（2026-11-21 进行中，未完成）**：派发层已重构为 `GfxBackend` 枚举 +
-  `gfx_dispatch.cpp`。`--renderer d3d11` 当前走 ANGLE 的 D3D11 上下文，原生 D3D11 实现保留在
-  `src/gfx_d3d11.cpp`，可用 `OPENCRAFT_D3D11_NATIVE=1` 打开继续调试，但画面尚未通过验证。
-  D3D12/D3D9 仍是返回失败的入口占位。`auto` 顺序保持 Vulkan→GL→ANGLE。
+- **原生 D3D11 后端（2026-12-06 已跑通，可玩）**：`--renderer d3d11` 现在直接走
+  `src/gfx_d3d11.cpp` 的原生实现（不再绕 ANGLE）。同机同参数与 Vulkan 对比：平均通道差
+  ≈5，色差>24 的像素 1.7%，差异集中在水平线附近（水面混合），地形/天空/UI 结构一致；
+  `--menu-shot` 静态菜单与 `--renderer angle` **逐字节相同**（注意：`--menu-shot` 存的是
+  `Menu` 画在 CPU 画布上的那张图，完全不经过 GPU 管线，所以它证明不了 UI 的方向，
+  要验 UI 方向必须抓真窗口，见第 7 条）。
+  排查中修掉的硬问题（按重要性）：
+  1. **插值寄存器错位**：`VSOut` 里 `SV_Position` 写在最前面时，D3D 把位置放在 o0，
+     而 TEXCOORD 按语义排在 o1/o2；片元端却按声明顺序拿 v0/v1，整体错开一位，
+     于是 PS 拿到的 `params` 实际是别的量（表现为全屏纯色）。修法：`SV_Position`
+     放结构体最后，语义用 TEXCOORD0/1，让两侧寄存器一一对应。
+  2. **图块下标要四舍五入**：`tex`/`wrap` 是"每个三角形恒定"的整数量，按 float 插值后
+     直接 `(uint)` 截断，会因为 2.9999→2 采到隔壁图块，表现为地面密集彩色噪点。
+     GL 档用 `flat` 没这个坑，HLSL 这边改成 `(uint)(v+0.5)`／`floor(v+0.5)`。
+  3. **mip 链没生成**：纹理创建缺 `D3D11_BIND_RENDER_TARGET | D3D11_RESOURCE_MISC_GENERATE_MIPS`，
+     `GenerateMips` 是空操作，1 级以上 mip 全为 0（黑、alpha=0），远处地形整片被
+     `discard` 掉，只剩近处。
+  4. **常量缓冲 RowPitch 必须为 0**：`UpdateSubresource` 给常量缓冲传字节数会静默失败，
+     区块全部叠在原点、UBO 读成 0。
+  5. **y 翻转**：`Mat4::perspective` 的 `m[5] = -f` 是替 Vulkan 补偿 y 朝下，D3D 需在
+     VS 里再翻一次；翻转后屏幕空间绕序随之改变，但 `FrontCounterClockwise = TRUE`
+     实测是对的（改成 FALSE 更差）。
+  6. 图集纹理不要开各向异性（足迹跨图块会串色），`MaxAnisotropy` 固定为 1。
+  7. **整层 UI 上下镜像（2026-12-10）**：`ui_VS.hlsl` / `menu_VS.hlsl` 直接把顶点里的
+     NDC 原样写进 `SV_Position`，而顶点按 Vulkan 约定给（y 向下为正，屏幕顶 y=-1），
+     D3D 的 NDC y 朝上，于是整层 UI 垂直镜像：菜单文字倒置、按钮次序颠倒、快捷栏跑到
+     屏幕顶部。修法只加 `o.pos.y = -o.pos.y`，**不要顺手翻 uv**：y 翻过来后顶点仍落在
+     同一屏幕像素，uv 跟着顶点走，纹理不会跟着倒。3D 管线不受影响（那边已按第 5 条翻过）。
+  **注意 MinGW 的 `d3d11.h` 与官方 ABI 不一致**（`DrawIndexed` 声明就少两个参数），
+  原生 D3D 后端必须用 MSVC 构建验证，MinGW 版结果不可信。
+- **UI 颜色按显示值解释（2026-12-11 修）**：UI 的顶点色与图集字节本来是「显示空间」的
+  数值（`sel?0.45:0.15`、`alpha 0.95` 这类都是照着屏幕上看到的灰写的），但 sRGB 后端
+  （Vulkan/D3D11/GL3.3，交换链与离屏 RT 都是 `_SRGB`）里片元输出被当作**线性**值，硬件
+  编码一次再进混合，结果快捷栏格子发灰：tint 0.15 在白天空上应显示 38，实测 105（四后端
+  全是 105，所以不是某个后端的混合参数问题，是整层 UI 的颜色语义错了）。修法是在三个
+  sRGB 后端的 UI 片元着色器里对 `tint.rgb` 做精确 sRGB→线性解码（分段曲线，**不要用
+  pow(2.2)**：UI 颜色集中在 0.05~0.45 的暗段，pow 2.2 在这里会差两三倍），alpha 原样
+  相乘不动。`shaders/ui.frag`、`shaders/gl330/ui.frag.glsl`、`shaders/hlsl11/ui_PS.hlsl`
+  各一份；`gl120`/`gles100` 老档在编码空间混合，本来就对，不动。菜单那种 (1,1,1,1) 的
+  全屏 quad 走 `menu_PS`/`menu.frag`，不受影响。
+  **已知残差**：sRGB 三后端现在是 71，老 GL/ANGLE 档是 42（白天空上叠 alpha 0.95 的黑）。
+  差别的原因是老档在编码空间混合、sRGB 档只能在线性空间混合，除非把 UI 单独画到 UNORM
+  目标再合成，否则拿不到像素级一致——这是架构级改动，暂不做。
+- **水面只出顶面的老约定（2026-12-11 改）**：以前每列水只出最上面那张顶面，相邻水柱
+  高度不同处就留一条完全没有几何的竖缝，斜看进去看到的是高那侧水面的背面（发暗），
+  岸线上表现为一串深蓝三角楔形、水面台阶跳变处一道对角分界。现在（`buildChunkMesh`
+  末尾）：顶面比方块顶低 2/16（`kWaterSinkQ`，原版静止水就是 14/16 高，岸线才有厚度），
+  再给每列水面补"从邻居水面到本地水面"的侧壁（世界面高度表 `colTop` 带一圈邻居，
+  落差 >16 时按方块切片，单张面的 v 只有 uint8）。岸线一侧由不透明陆地自己的侧面负责，
+  不能重复出；**只补 B_WATER**，岩浆也走这条水 pass 的蓝色 tint，补侧壁只会更乱。
+  贪心合并仍然只认同高度（`sameWater` 里带 y），侧壁不参与合并。
+- **天空渐变上下颠倒（2026-12-11 修，D3D11）**：`sky_VS.hlsl` 的全屏三角形按 Vulkan
+  约定生成 NDC（y 向下为正），D3D 的 y 朝上，整张渐变上下镜面翻转——地平线色跑到天顶，
+  看起来像"天空被冲淡"。修法 `o.pos.y = -ndc.y`，uv 跟着顶点走不要翻，与 `ui_VS`
+  同源。凡是 HLSL 里用 `SV_VertexID` 拼全屏三角形的地方都要按这条检查；纹理/渐变
+  走向反了先怀疑这里，别先去怀疑采样坐标。
+- **存档名编码（2026-12-10 修）**：`fs::path::string()` 在 Windows 上走系统 ANSI 代码页，
+  中文存档目录名会变成 GBK 字节；而 `save.cpp` 的 `u8()` 把 `std::string` 直接当 UTF-8
+  解释，用 GBK 字节构造 `path` 会抛 `filesystem_error`（MSVC 下 `--menu-shot` 直接崩，
+  MinGW 因为默认行为不同恰好没触发）。新增 `nameUtf8()` 统一取 `filename().u8string()`，
+  `listSaves` 与 `saveWorld` 枚举 chunks 文件两处都改用它。以后凡是要把路径里的文件名
+  变成 `std::string` 再交给 `u8()`，都必须走 `u8string()`。
+- **D3D12 / D3D9 仍是返回失败的入口占位**（已补 `#include "window.hpp"`，否则 MSVC
+  链接期会因 class/struct 修饰名不同而 LNK2019）。`auto` 顺序保持 Vulkan→GL→ANGLE。
 - **控制台中文**：Windows 入口已调用 `SetConsoleOutputCP(CP_UTF8)` / `SetConsoleCP(CP_UTF8)`，
   cmd / PowerShell / 双击运行均可正常显示中文输出。
 - **OpenGL 3.3 档**：`CreateGlContext` 原来把 `WGL_CONTEXT_MAJOR_VERSION_ARB` / `MINOR` 错写成
@@ -75,6 +135,13 @@ Opencraft 是一个 C++20 写的单进程体素沙盒游戏，自带手写 Vulka
   真正清空，近处地形被旧深度挡掉。`CmdBeginRenderPass` 清屏前强制 `DepthMask(true)` 修复。
 - **GL 老设备档**：区块缓冲会被 `freePool_` 复用并原地改写，`EnsureLegacyFormat` 现在按数据签名
   重建转换后的顶点/索引缓冲，避免复用后画出上一块几何。
+- **虚拟机 Mesa 上 GL 3.3 全部管线编译失败（2026-11-22）**：虚拟机是 Mesa 24.1 / SVGA3D，`gl330/`
+  的 12 个着色器用 `#version 330 core` 配 `layout(location=N)`，严格驱动要求显式启用
+  `GL_ARB_separate_shader_objects`（或升到 GLSL 4.20）；Intel 宽松放过，Mesa 全部拒绝，
+  导致 `Renderer init failed` 崩溃。修法：12 个文件在 `#version` 后加
+  `#extension GL_ARB_separate_shader_objects : enable`；另外 `gfx_gl.cpp` 的 `makePipeline`
+  在编译前调 `EnsureLocationExtension`，旧版 `shaders/` 目录缺声明时也在内存里注入兜底。
+  验证：`glslangValidator -S vert/frag`（严格模式，能复现去掉声明后的报错）12 个全过。
 - **ANGLE 白屏**：`gfxGLSwap` 原来先检查 `g_glctx.valid`，ANGLE 不经过 WGL 所以该标志永远为
   false，`eglSwapBuffers` 从未被调用，交互窗口一直显示白色（静态截图走 `readPixels` 所以测不出）。
   现在 EGL 分支在检查前直接交换。
@@ -106,6 +173,79 @@ Opencraft 是一个 C++20 写的单进程体素沙盒游戏，自带手写 Vulka
   寻路没有门/铁栏杆等特殊节点（铁栏杆按 FENCE 处理）、没有"挖开阻挡"（BreachGoal）。
 
 ### 最近一次验证
+
+- **2026-12-12 三项残差收口（本轮）**：
+  - **水面跨后端色差的真因不是混合空间，是 D3D11 的图集 mip 被关掉了**：
+    `gfx_d3d11.cpp` 的 `CreateImage` 里留着一行 `rec.mips = 1;  // 临时：验证 mip 是否
+    导致远处 alpha 被稀释`，D3D 全程只采 mip0，而 Vulkan 采到 mip4，斜视的大片水面
+    与树冠必然对不上。同时 D3D 侧没填 `ctx.props.limits.maxSamplerAnisotropy`（是 0），
+    渲染层据此把各向异性也关了。三处一起修：删掉那行临时赋值；`SetupContext` 里补
+    `maxSamplerAnisotropy = 16`；`CreateSampler` 按 `ci->anisotropyEnable/maxAnisotropy`
+    映射到 `D3D11_FILTER_ANISOTROPIC`。效果：沙滩机位 `400,120,400 yaw45 pitch-25`，
+    色差>8 的像素 19363 → 12177（2.1% → 1.3%），肉眼看两边已无可辨差别；深海机位
+    `0,66,0` 仍逐像素相同。剩下的逐像素噪声来自两边 mip 生成算法（GenerateMips 盒式
+    对 Vulkan blit）与树叶 alpha 裁边，属驱动级差异，不再追。
+  - **UI 半透明混色统一到 42**：不再靠调 tint，而是让 UI 整段画在"显示空间"目标上。
+    Vulkan 建一张 UNORM 中间图 + 独立 render pass（拷入 → 画 UI → 拷回交换链）；
+    D3D11 建 TYPELESS 离屏纹理配 UNORM RTV（`CopyResource` 进出）；GL 3.3 段内关
+    `GL_FRAMEBUFFER_SRGB`；老 GL 2.1 与 ANGLE 本来就是显示空间混合，不参与。
+    UI 片元着色器反过来把 sRGB 图集的采样值用 `linearToSrgb` 编回显示值。
+    验证：同一机位取快捷栏格底 (496,674)，vulkan / opengl3.3 / angle / gl2.1 / d3d11
+    **全部 42**（上一轮是 71）。
+  - **岩浆**：mesher 的"流体侧壁"段按同种流体封口（水和岩浆分开记账），岩浆落差也补墙；
+    顶点 w 的岩浆位（4）让五份流体着色器跳掉蓝色 tint、alpha=1。`meshtest` 新增
+    "岩浆台阶补出 16 张侧壁 + 每个顶点都带岩浆标记"用例并通过；下界 `500,45,500`
+    截图里岩浆是纯橙 (148,26,0)，不再是半透明紫黑。
+  - 顺带修：`shaders/gl120` 与 `shaders/gles100` 的 water 片元用了位运算（GLSL 1.20 /
+    ES 1.00 不支持，老档与 ANGLE 直接编译失败），改成 `floor` + `mod` 还原标记。
+  - 5 个自检全过；MinGW（`build`）与 MSVC（`build-msvc`）两套都重编通过；
+    `build/_shimlib` 已删（`C:\msys64\mingw64\lib\libgcc_s.a` 读不了的问题用户已修，
+    MinGW 链接不再需要 `LIBRARY_PATH` 绕过）。
+
+- **2026-12-11 UI 半透明混色 / 水面侧壁 / 天空翻转（本轮）**：
+  - 同一机位 `--pos -300,200,-700 --yaw 0 --pitch 10`（海洋雪原，天空 (247,254,254)），
+    取快捷栏格子底像素 (496,674)：修前 D3D11 105 / Vulkan 105 / GL3.3 105；修后
+    D3D11 71 / Vulkan 71 / GL3.3 70~71；老 GL/ANGLE 档仍是 42（未改，见残差说明）。
+    纯黑背景上同一 tint 是 38，即 0.15 显示值应有的样子。
+  - 上一轮「D3D 108 vs Vulkan 41」的判断**是错的**，已推翻：那帧 Vulkan 图在 x=640 有
+    一条 227 行高的方块选中轮廓竖棱正好压在准星上（两层黑叠一起），而 D3D 那帧 raycast
+    没命中，只有 12 行准星，属比较假象。四后端 tint 本来就是同一个值。
+  - MinGW（`build`）与 MSVC（`build-msvc`）都重编通过；
+    `meshtest`/`portalselftest`/`portalflowtest`/`blockupdatetest`/`endprobe` 失败 0。
+  - 水面侧壁：机位 `--pos 400,120,400 --yaw 45 --pitch -25`（沙滩海岸），修前岸线上
+    一串深蓝三角楔形、水面台阶之间的暗蓝带，修后岸线只剩水和沙各自的正确面。
+    `meshtest` 增补：岸线不出侧壁、一步台阶补出 16 张整格高侧壁且总面积
+    256+16 格（1/256 格精度核对），三条老用例改成"四周石头围岸"，因为孤立区块的
+    四边现在会正确算出水墙。sRGB 三后端水下/岸边颜色一致。
+  - 天空渐变上下颠倒（本条是新发现的 D3D11 bug）：`sky_VS.hlsl` 的全屏三角形按
+    Vulkan 的 NDC 约定生成（y 向下为正），D3D 的 y 朝上，于是整张渐变镜面翻转——
+    地平线色跑到天顶。同一机位 x=640 竖直采样 y=40/200/380：D3D 修前
+    (201,226,243)→(182,211,241)（上亮下暗），Vulkan (163,198,239)→(184,213,241)
+    （上暗下亮）；`o.pos.y = -ndc.y`（uv 跟着顶点走，不要翻 uv）之后 D3D 与 Vulkan
+    逐像素相同，整图色差>8 的像素从 340822 降到 19363。修法与 `ui_VS` 完全同源。
+  - 环境坑：`C:\msys64\mingw64\lib\libgcc_s.a` 被系统级拒绝读取（`icacls` 也读不出 ACL，
+    同目录其他 .a 正常），MinGW 链接报 `cannot find -lgcc_s`。绕过：`gendef` + `dlltool`
+    从 `libgcc_s_seh-1.dll` 重造 import lib 放 `build/_shimlib`，链接时设
+    `LIBRARY_PATH=D:\a\e\build\_shimlib`。未根治。
+  - 环境坑：`C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC` 已经不存在
+    （只剩 `Llvm`），`build-msvc` 原来指向 `18\...\14.51.36231\cl.exe`，链接直接
+    "CreateProcess failed"。已把 `build-msvc` 重新 configure 到 VS2022 的
+    `14.44.35207`（原缓存备份在 `build-msvc/CMakeCache.txt.vs18.bak`）。
+  - 环境坑：`build`/`build-msvc` 的自动打包步骤要调 `powershell`，PATH 里必须带
+    `C:\Windows\System32\WindowsPowerShell\v1.0`，否则链接完成后报
+    "'powershell' is not recognized" 并让整个 build 失败。
+  - 还剩的跨后端差异（未修）：同一水面像素 D3D11 (29,56,174) vs Vulkan (28,52,161)，
+    蓝通道差 9~13，整块水面 18.7% 像素有差异而天空/沙地完全一致，怀疑是水面半透明
+    叠加层数或混合约定不同，需要单独查。
+
+- **2026-12-10 D3D11 UI 方向 / 存档名编码**：
+  - MSVC + 原生 D3D11 **真窗口抓图**（`PrintWindow`，窗口 1296×759）：菜单"单人游戏"
+    在上、"选项"与"退出游戏"在下、版本号右下且文字正立；`--renderer d3d11 --screenshot`
+    的世界截图里快捷栏回到屏幕底部。修前同一位置是整层上下镜像（见用户截图）。
+  - `--menu-shot` 只能复现渲染前的 CPU 画布，**不能**用来验 UI 方向，不要再拿它当证据。
+  - MSVC 存档列表不再崩：`build-msvc/saves/世界1` 这类中文目录能正常列出（`nameUtf8()`）。
+  - `build/`（MinGW）与 `build-msvc/`（MSVC）都重编 `opencraft` 通过；
+    `meshtest`/`portalselftest`/`portalflowtest`/`blockupdatetest`/`endprobe` 失败 0。
 
 - **2026-10-06 方块更新 / 生物 / Linux**（本轮）：
   - `blockupdatetest` 15 项全过（沙子下落与落地、整列坍塌、火把/墙火把失去支撑、

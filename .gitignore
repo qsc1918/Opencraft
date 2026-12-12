@@ -3,6 +3,8 @@
 /build-linux/
 /build-mingw/
 /build-dbg/
+# 用 MSVC 交叉验证 D3D 后端时的独立构建目录（MinGW 的 d3d11.h ABI 不可靠）
+/build-msvc/
 
 # 游戏资源（从 Minecraft 提取，按 Mojang EULA 不随仓库分发）
 # 例外：font/ 是 OFL 授权的开源字体烘焙产物，必须入库，否则 CI 出的包没有菜单字体。

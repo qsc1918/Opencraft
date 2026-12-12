@@ -257,6 +257,17 @@ std::string GlShaderPath(const std::string& spvDir, const std::string& name) {
     return p;
 }
 
+// GLSL 330 下显式 location 必须启用 SSO 扩展，否则 Mesa 等严格驱动会拒绝编译。
+// 着色器文件已带声明；这里在内存里再兜底一次，避免旧版 shaders 目录导致渲染器初始化失败。
+void EnsureLocationExtension(std::string& src) {
+    if (g_glLegacy || g_gfxUseGLES) return;
+    if (src.find("GL_ARB_separate_shader_objects") != std::string::npos) return;
+    if (src.find("layout(location") == std::string::npos) return;
+    size_t nl = src.find('\n');
+    if (nl == std::string::npos) return;
+    src.insert(nl + 1, "#extension GL_ARB_separate_shader_objects : enable\n");
+}
+
 uint32_t CompileShader(unsigned int type, const std::string& src, const char* label) {
     uint32_t s = gfxgl::CreateShader(type);
     const char* ptr = src.c_str();
@@ -947,6 +958,8 @@ VkPipeline makePipeline(VkCtx& ctx, VkRenderPass rp, VkPipelineLayout layout,
     if (vsSrc.empty()) { fprintf(stderr, "[gl] 找不到着色器 %s\n", path.c_str()); return VK_NULL_HANDLE; }
     std::string fsSrc = ReadText(GlShaderPath(shaderDir, fsName));
     if (fsSrc.empty()) { fprintf(stderr, "[gl] 找不到着色器 %s\n", fsName); return VK_NULL_HANDLE; }
+    EnsureLocationExtension(vsSrc);
+    EnsureLocationExtension(fsSrc);
     uint32_t v = ::CompileShader(gfxgl::kVertShader, vsSrc, vsName);
     uint32_t f = ::CompileShader(gfxgl::kFragShader, fsSrc, fsName);
     if (!v || !f) { if (v) gfxgl::DeleteShader(v); if (f) gfxgl::DeleteShader(f); return VK_NULL_HANDLE; }
@@ -983,3 +996,17 @@ bool gfxGLInit(VkCtx& ctx, Window& win, int w, int h, bool forceLegacy) { return
 void gfxGLSwap(VkCtx& ctx) { gfxgl::gfxGLSwap(ctx); }
 void gfxGLShutdown(VkCtx& ctx) { gfxgl::gfxGLShutdown(ctx); }
 uint32_t& GfxSkyTriangle() { return gfxgl::GfxSkyTriangle(); }
+// UI 显示空间段：3.3 档平时开着 GL_FRAMEBUFFER_SRGB，画 UI 前关掉就回到显示空间混合
+// （老 2.1 档本来就是这个行为，所以两边观感一致）。2.1 档与 ANGLE 不参与。
+namespace gfxgl {
+bool gfxUISpaceActive() { return g_glctx.valid && !g_glctx.legacy; }
+bool gfxUISpaceBegin(VkCtx&) {
+    if (!gfxUISpaceActive()) return false;
+    gfxgl::Disable(gfxgl::kFramebufferSrgb);
+    return true;
+}
+void gfxUISpaceEnd(VkCtx&) {
+    if (!gfxUISpaceActive()) return;
+    gfxgl::Enable(gfxgl::kFramebufferSrgb);
+}
+} // namespace gfxgl

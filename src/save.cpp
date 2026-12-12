@@ -27,6 +27,14 @@ static fs::path u8(const std::string& s) {
     return fs::path(reinterpret_cast<const char8_t*>(s.c_str()));
 }
 
+// Windows 的 path::string() 走系统 ANSI 代码页，中文名会变成 GBK 字节；
+// 本工程其余部分一律按 UTF-8 处理路径（u8() 直接当 UTF-8 解释），
+// 拿 GBK 字节再构造 path 会直接抛 filesystem_error。必须取 u8string()。
+static std::string nameUtf8(const fs::path& p) {
+    std::u8string s = p.filename().u8string();
+    return std::string(reinterpret_cast<const char*>(s.c_str()), s.size());
+}
+
 static fs::path levelPath(const std::string& name, const std::string& dir) {
     return u8(dir) / u8(name) / "level.dat";
 }
@@ -45,7 +53,7 @@ std::vector<WorldSave> listSaves(const std::string& dir) {
     if (!fs::exists(base)) return out;
     for (const auto& e : fs::directory_iterator(base)) {
         if (!e.is_directory()) continue;
-        std::string name = e.path().filename().string();
+        std::string name = nameUtf8(e.path());
         WorldSave s = saveInfo(name, dir);
         s.name = name;
         out.push_back(s);
@@ -114,7 +122,7 @@ bool saveWorld(World& world, const Player& player, const std::string& name,
             if (!edits.empty() && fs::exists(u8(edits))) {
                 for (const auto& e : fs::directory_iterator(u8(edits))) {
                     if (!e.is_regular_file()) continue;
-                    std::string fn = e.path().filename().string();
+                    std::string fn = nameUtf8(e.path());
                     unsigned fd = 0; int fcx = 0, fcz = 0;
                     if (std::sscanf(fn.c_str(), "d%u_%d_%d.bin", &fd, &fcx, &fcz) != 3) continue;
                     if (fd != d) continue;

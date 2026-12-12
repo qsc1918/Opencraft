@@ -1,6 +1,8 @@
 #include "mesher.hpp"
 #include "blocks.hpp"
 #include <algorithm>
+#include <array>
+#include <climits>
 #include <cmath>
 
 namespace {
@@ -482,7 +484,11 @@ struct GreedyGrid {
 };
 thread_local GreedyGrid g_grid;
 
-// 水面只有顶面，一层一张表就够；相邻水面高度不同就不共面，所以 y 也要参与比较。
+// 水面高度：比方块顶低 2/16（原版静止水就是 14/16 高）。不沉下去的话水面与方块顶
+// 齐平，岸线和台阶一点厚度都没有；沉下去之后相邻水柱的落差才有侧面可看。
+const int kWaterSinkQ = 2;
+
+// 水面每列一张表（记顶面），相邻水面高度不同就不共面，所以 y 也要参与比较。
 struct WaterCell {
     uint8_t tile = 0, shade = 0, y = 0;
     bool present = false, used = false;
@@ -494,11 +500,13 @@ inline bool sameWater(const WaterCell& a, const WaterCell& b) {
 // uv 是 uint8（以 1/16 格为单位），合并超过 15 格就溢出 255，按这个上限截断
 const int kMaxMergeBlocks = 15;
 // 顶点 w 分量交给着色器：合并出的大面 uv 会超出单个图块，需要按图块平铺。
-enum : int16_t { kWrapU = 1, kWrapV = 2 };
+// bit2 是"这是岩浆"：岩浆和水平面共用一条流体管线，但岩浆不乘蓝色 tint、也不透明。
+enum : int16_t { kWrapU = 1, kWrapV = 2, kLavaBit = 4 };
 
 // 输出一张轴对齐矩形：coord=每条轴的起点（1/16 格），span=跨度（法线轴为 0）
 static void emitRect(std::vector<TerrainVertex>& verts, std::vector<uint32_t>& idx, int f,
-                     const int coord[3], const int span[3], uint8_t tile, uint8_t shade) {
+                     const int coord[3], const int span[3], uint8_t tile, uint8_t shade,
+                     int16_t extraW = 0) {
     const FaceLayout& L = kLayout[f];
     const uint32_t base = (uint32_t)verts.size();
     const int su = span[L.slotAxis[L.uSlot]];
@@ -514,7 +522,7 @@ static void emitRect(std::vector<TerrainVertex>& verts, std::vector<uint32_t>& i
         vt.v = (uint8_t)((L.vFlip ? !atMaxV : atMaxV) ? sv : 0);
         vt.tex = tile;
         vt.shade = shade;
-        vt.w = (int16_t)((su > 16 ? kWrapU : 0) | (sv > 16 ? kWrapV : 0));
+        vt.w = (int16_t)((su > 16 ? kWrapU : 0) | (sv > 16 ? kWrapV : 0) | extraW);
         verts.push_back(vt);
     }
     idx.push_back(base);     idx.push_back(base + 1); idx.push_back(base + 2);
@@ -681,8 +689,8 @@ ChunkMeshData buildChunkMesh(const MeshView& view) {
                 if (id == B_AIR) continue;
 
                 if (id == B_WATER || id == B_LAVA) {
-                    // 只出顶面：侧面/底面透过半透明水面看不见，
-                    // 还会产生发暗的瑕疵。
+                    // 顶面单独收进 waterPlane，稍后合并；侧面由后面单独补（只见于
+                    // 相邻水柱有落差的边界），这里仍然不出常规侧面/底面。
                     if (fluidCull(view.at(x, y + 1, z))) continue;
                     WaterCell& wc = waterPlane[x + z * CHUNK_SIZE];
                     wc.present = true;
@@ -814,12 +822,97 @@ ChunkMeshData buildChunkMesh(const MeshView& view) {
                 for (int a = 0; a < w; a++)
                     waterPlane[i0 + a + (i1 + b) * CHUNK_SIZE].used = true;
             int coord[3] = {0, 0, 0}, span[3] = {0, 0, 0};
-            coord[wl.na] = (kNormal[F_PY][wl.na] > 0 ? (c0.y + 1) : c0.y) * 16;
+            coord[wl.na] = (kNormal[F_PY][wl.na] > 0 ? (c0.y + 1) : c0.y) * 16 - kWaterSinkQ;
             coord[wl.slotAxis[0]] = i0 * 16;
             coord[wl.slotAxis[1]] = i1 * 16;
             span[wl.slotAxis[0]] = w * 16;
             span[wl.slotAxis[1]] = h * 16;
-            emitRect(wv, wi, F_PY, coord, span, c0.tile, c0.shade);
+            emitRect(wv, wi, F_PY, coord, span, c0.tile, c0.shade,
+                     c0.tile == T_LAVA ? kLavaBit : 0);
+        }
+    }
+
+    // ---- 流体侧壁 ----
+    // 只出顶面时，相邻水柱高度不同处会留一条完全没有几何的竖缝：斜看进去看到的
+    // 是高那侧水面的背面（发暗），岸线上就是一串深蓝三角楔形、水面整体跳变的地方
+    // 再被拉成一道对角分界。这里给每列流体补上"从邻居表面到本地表面"的那一段侧壁，
+    // 把水体封起来；岸线那一侧由不透明陆地自己的侧面负责，不用重复出。
+    // 水和岩浆共用这套：岩浆在着色器里不透明、不乘蓝色 tint（见 kLavaBit）。
+    {
+        const int kRing = CHUNK_SIZE + 2;
+        // 每列能看到流体表面的高度（1/16 格，绝对高度）；INT_MIN = 这列没有流体
+        static thread_local std::array<int, kRing * kRing> colTop;
+        // 同列的流体方块 id（B_AIR = 没有）：水和岩浆不互相封口
+        static thread_local std::array<uint8_t, kRing * kRing> colFluid;
+        colTop.fill(INT_MIN);
+        colFluid.fill((uint8_t)B_AIR);
+        for (int z = -1; z <= CHUNK_SIZE; z++) {
+            for (int x = -1; x <= CHUNK_SIZE; x++) {
+                int& t = colTop[(x + 1) + (z + 1) * kRing];
+                for (int y = WORLD_HEIGHT - 1; y >= 0; y--) {
+                    uint8_t nb = view.at(x, y, z);
+                    if (nb == B_WATER || nb == B_LAVA) {
+                        // 上面还压着流体或实心方块，这格就不是能看到的表面
+                        if (!fluidCull(view.at(x, y + 1, z))) {
+                            t = (y + 1) * 16 - kWaterSinkQ;
+                            colFluid[(x + 1) + (z + 1) * kRing] = nb;
+                        }
+                        break;
+                    }
+                    if (blockIsOpaque(nb)) break;  // 被实心方块盖住，看不到
+                }
+            }
+        }
+
+        static const int kWallFace[4] = {F_PX, F_NX, F_PZ, F_NZ};
+        for (int i1 = 0; i1 < CHUNK_SIZE; i1++) {
+            for (int i0 = 0; i0 < CHUNK_SIZE; i0++) {
+                const WaterCell& c = waterPlane[i0 + i1 * CHUNK_SIZE];
+                if (!c.present) continue;
+                const uint8_t fluid = (c.tile == T_LAVA) ? (uint8_t)B_LAVA : (uint8_t)B_WATER;
+                const int16_t lavaW = (c.tile == T_LAVA) ? kLavaBit : 0;
+                const int topQ = (c.y + 1) * 16 - kWaterSinkQ;
+                // 这列流体的底：只认同种流体，悬崖式落差才补得出整面
+                int botQ = c.y * 16;
+                for (int y = c.y - 1; y >= 0; y--) {
+                    if (view.at(i0, y, i1) != fluid) break;
+                    botQ = y * 16;
+                }
+                for (int d = 0; d < 4; d++) {
+                    const int f = kWallFace[d];
+                    const int nx = i0 + kNormal[f][0], nz = i1 + kNormal[f][2];
+                    // 岸线：不透明陆地自己的侧面已经把这面挡住了
+                    if (blockIsOpaque(view.at(nx, c.y, nz))) continue;
+                    const int ni = (nx + 1) + (nz + 1) * kRing;
+                    const int nTop = colTop[ni];
+                    const bool same = colFluid[ni] == fluid;
+                    if (same && nTop >= topQ) continue;  // 同种流体、不比自己低，没有落差
+                    const int y0 = (same && nTop != INT_MIN) ? std::max(nTop, botQ) : botQ;
+                    auto emitWall = [&](int lo, int hi) {
+                        int coord[3] = {i0 * 16, lo, i1 * 16};
+                        int span[3] = {0, hi - lo, 0};
+                        if (f == F_PX || f == F_NX) {
+                            coord[0] = (f == F_PX ? i0 + 1 : i0) * 16;
+                            span[2] = 16;
+                        } else {
+                            coord[2] = (f == F_PZ ? i1 + 1 : i1) * 16;
+                            span[0] = 16;
+                        }
+                        emitRect(wv, wi, f, coord, span, c.tile, bakeShade(f, 3, true), lavaW);
+                        markGeomY(lo / 16);
+                    };
+                    if (topQ - y0 <= 16) {
+                        emitWall(y0, topQ);   // 常见的一步落差：一张面就够
+                    } else {
+                        // 悬崖式落差：单张面的 v 只有 uint8，按方块高度切片，
+                        // 每片都从方块底开始算 uv，竖向贴图才不会错位。
+                        for (int by = y0 / 16 * 16; by < topQ; by += 16) {
+                            const int lo = std::max(y0, by), hi = std::min(topQ, by + 16);
+                            if (hi > lo) emitWall(lo, hi);
+                        }
+                    }
+                }
+            }
         }
     }
     return m;

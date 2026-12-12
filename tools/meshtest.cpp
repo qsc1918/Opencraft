@@ -68,6 +68,19 @@ static Geom measureOpen(const std::vector<TerrainVertex>& verts, const std::vect
 }
 static Geom opaqueGeom(const ChunkMeshData& m) { return measureOpen(m.opaqueVerts, m.opaqueIdx); }
 
+// 竖直（非水平）的四边形个数：水面侧壁用
+static long long verticalQuads(const std::vector<TerrainVertex>& verts,
+                               const std::vector<uint32_t>& idx) {
+    long long n = 0;
+    for (size_t q = 0; q + 6 <= idx.size(); q += 6) {
+        const TerrainVertex* p = &verts[idx[q]];
+        int lo = 1 << 30, hi = -1;
+        for (int k = 0; k < 4; k++) { lo = std::min(lo, (int)p[k].y); hi = std::max(hi, (int)p[k].y); }
+        if (hi > lo) n++;
+    }
+    return n;
+}
+
 // 16 格宽受顶点 uv 是 uint8 限制：单方向最多铺 15 格，剩一条窄边单独出
 // （合并，顶点里 1 格 = 16 单位，255/16 = 15）
 int main() {
@@ -190,12 +203,18 @@ int main() {
 
     printf("== 水面：同种流体叠层只留最上层顶面 ==\n");
     {
+        // 四周用石头围成岸：岸线那一侧不需要水面侧壁，只该有顶面。
         MeshView v;
         v.blocks.fill(B_AIR);
         fillBox(v, 0, 62, 0, 15, 62, 15, B_WATER);
+        fillBox(v, -1, 62, -1, -1, 63, 16, B_STONE);
+        fillBox(v, 16, 62, -1, 16, 63, 16, B_STONE);
+        fillBox(v, -1, 62, -1, 16, 63, -1, B_STONE);
+        fillBox(v, -1, 62, 16, 16, 63, 16, B_STONE);
         ChunkMeshData m = buildChunkMesh(v);
         checkEq(measureOpen(m.waterVerts, m.waterIdx).area, 16 * 16, "单层水：每格一张顶面");
         checkEq(waterQuads(m), 4, "合并后只剩 4 张（15x15 + 三条边）");
+        checkEq(verticalQuads(m.waterVerts, m.waterIdx), 0, "岸线不出侧壁");
         fillBox(v, 0, 63, 0, 15, 63, 15, B_WATER);
         m = buildChunkMesh(v);
         checkEq(measureOpen(m.waterVerts, m.waterIdx).area, 16 * 16, "再叠一层水：仍然只有一层顶面");
@@ -209,6 +228,39 @@ int main() {
         checkEq(waterQuads(m), 0, "水上方是不透明方块：顶面剔除");
     }
     {
+        // 一步台阶：中间 4x4 抬高一格，边界上每格都要补一张整格高的侧壁，
+        // 否则斜看过去能直接看进水体内部（深蓝三角楔形的来源）。
+        MeshView v;
+        v.blocks.fill(B_AIR);
+        fillBox(v, -1, 61, -1, 16, 61, 16, B_STONE);
+        fillBox(v, 0, 62, 0, 15, 62, 15, B_WATER);
+        fillBox(v, 6, 63, 6, 9, 63, 9, B_WATER);
+        fillBox(v, -1, 62, -1, -1, 63, 16, B_STONE);
+        fillBox(v, 16, 62, -1, 16, 63, 16, B_STONE);
+        fillBox(v, -1, 62, -1, 16, 63, -1, B_STONE);
+        fillBox(v, -1, 62, 16, 16, 63, 16, B_STONE);
+        ChunkMeshData m = buildChunkMesh(v);
+        Geom g = measureOpen(m.waterVerts, m.waterIdx);
+        check(g.sane, "水面几何全部轴对齐");
+        long long totalArea = 0, walls = 0;
+        for (size_t q = 0; q + 6 <= m.waterIdx.size(); q += 6) {
+            const TerrainVertex* p = &m.waterVerts[m.waterIdx[q]];
+            int lo[3] = {1 << 30, 1 << 30, 1 << 30}, hi[3] = {-1, -1, -1};
+            for (int k = 0; k < 4; k++) {
+                int c[3] = {p[k].x, p[k].y, p[k].z};
+                for (int a = 0; a < 3; a++) { lo[a] = std::min(lo[a], c[a]); hi[a] = std::max(hi[a], c[a]); }
+            }
+            long long a2 = 1;
+            for (int a = 0; a < 3; a++)
+                if (hi[a] > lo[a]) a2 *= (hi[a] - lo[a]);
+            totalArea += a2;
+            if (lo[1] != hi[1]) walls++;   // 竖直的才算侧壁
+        }
+        // 顶面 16x16 格 + 4x4 台阶一圈 16 张侧壁（每张 1 格宽 x 1 格高）
+        checkEq(totalArea, (16 * 16 + 16) * 256, "顶面 + 台阶侧壁的总面积（1/256 格）");
+        checkEq(walls, 16, "台阶边界补出 16 张侧壁");
+    }
+    {
         MeshView v;
         v.blocks.fill(B_AIR);
         // 高度差了两格的水面不能并成一张（不共面）
@@ -217,6 +269,34 @@ int main() {
         fillBox(v, 3, 62, 3, 3, 62, 3, B_WATER);
         ChunkMeshData m = buildChunkMesh(v);
         checkEq(measureOpen(m.waterVerts, m.waterIdx).area, 16 * 16, "水面覆盖面积不变");
+    }
+
+    printf("== 岩浆：侧壁同样要补，且面都带岩浆标记 ==\n");
+    {
+        // 岩浆和水的侧壁是同一段代码出的，这里确认岩浆也补了墙、并且顶点 w 带 4 这一位
+        //（着色器靠它免掉水的蓝色 tint 和不透明度）。
+        MeshView v;
+        v.blocks.fill(B_AIR);
+        fillBox(v, -1, 61, -1, 16, 61, 16, B_STONE);
+        fillBox(v, 0, 62, 0, 15, 62, 15, B_LAVA);
+        fillBox(v, 6, 63, 6, 9, 63, 9, B_LAVA);
+        fillBox(v, -1, 62, -1, -1, 63, 16, B_STONE);
+        fillBox(v, 16, 62, -1, 16, 63, 16, B_STONE);
+        fillBox(v, -1, 62, -1, 16, 63, -1, B_STONE);
+        fillBox(v, -1, 62, 16, 16, 63, 16, B_STONE);
+        ChunkMeshData m = buildChunkMesh(v);
+        int walls = 0, marked = 0;
+        for (size_t q = 0; q + 6 <= m.waterIdx.size(); q += 6) {
+            const TerrainVertex* p = &m.waterVerts[m.waterIdx[q]];
+            int lo = p[0].y, hi = p[0].y;
+            for (int k = 1; k < 4; k++) { lo = lo < p[k].y ? lo : p[k].y; hi = hi > p[k].y ? hi : p[k].y; }
+            if (lo != hi) walls++;
+        }
+        for (const TerrainVertex& tv : m.waterVerts)
+            if ((tv.w & 4) != 0) marked++;
+        checkEq(walls, 16, "岩浆台阶边界补出 16 张侧壁");
+        check(marked == (int)m.waterVerts.size(), "岩浆面每张都带岩浆标记");
+        check(waterQuads(m) > 0, "岩浆确实进了流体网格");
     }
 
     printf("== 遮挡剔除：分段共享面的可见性 ==\n");

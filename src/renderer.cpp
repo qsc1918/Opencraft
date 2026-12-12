@@ -145,8 +145,8 @@ bool Renderer::init(VkCtx& ctx, Window& win, const std::string& assetDir,
     waterPipe_ = gfxutil::makePipeline(ctx, ctx.renderPass, terrainLayout_, shaderDir,
                               "water.vert.spv", "water.frag.spv",
                               &terrBinding, terrAttrs, 1, 2,
-                              // 水面只有顶层一张面（网格化时就剔掉了侧面/底面），
-                              // 从水下抬头看的这张面是背面，开背面剔除会整片消失。
+                              // 水体的顶面与落差处的侧壁都在这里：从水下抬头看顶面是
+                              // 背面，开背面剔除会整片消失，所以不剔。
                               VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_CULL_MODE_NONE,
                               true, true, false);
 
@@ -166,6 +166,16 @@ bool Renderer::init(VkCtx& ctx, Window& win, const std::string& assetDir,
                            &uiBinding, uiAttrs, 1, 3,
                            VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_CULL_MODE_NONE,
                            true, false, false);
+    // UI 显示空间段（见 gfxUISpaceBegin）：Vulkan 上 UI 画在另一张 UNORM 图里，
+    // 渲染通道不同，管线也不能复用。
+    if (ctx.uiPass) {
+        uiPipeUI_ = gfxutil::makePipeline(ctx, ctx.uiPass, uiLayout_, shaderDir,
+                               "ui.vert.spv", "ui.frag.spv",
+                               &uiBinding, uiAttrs, 1, 3,
+                               VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_CULL_MODE_NONE,
+                               true, false, false);
+        if (!uiPipeUI_) fprintf(stderr, "[renderer] WARNING: UI 显示空间管线创建失败\n");
+    }
 
     if (!terrainPipe_ || !waterPipe_ || !skyPipe_ || !uiPipe_) {
         fprintf(stderr, "[renderer] pipeline failure: %d %d %d %d\n",
@@ -686,7 +696,7 @@ bool Renderer::render(VkCtx& ctx, const Camera& cam, Player& player, Input& in, 
     vkBeginCommandBuffer(cb, &bi);
 
     VkClearValue clears[2];
-    clears[0].color = {{0.35f, 0.55f, 0.86f, 1.0f}};
+    clears[0].color = {{1.0f, 0.0f, 0.0f, 1.0f}};
     clears[1].depthStencil = {1.0f, 0};
     VkRenderPassBeginInfo rp = {};
     rp.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
@@ -728,11 +738,18 @@ bool Renderer::render(VkCtx& ctx, const Camera& cam, Player& player, Input& in, 
 
     drawChunks(ctx, cam);
 
-    if (drawUI) {
-        drawUIOverlay(ctx, cam, in);
+    if (drawUI && gfxUISpaceActive(ctx)) {
+        // UI 不能直接混在 sRGB 目标上：硬件会把两侧解到线性空间再混，半透明面板
+        // 出来比原版（显示空间混合）浅一截。所以 UI 单独走一段显示空间目标。
+        vkCmdEndRenderPass(cb);
+        if (gfxUISpaceBegin(ctx, cb, imageIndex)) {
+            drawUIOverlay(ctx, cam, in);
+            gfxUISpaceEnd(ctx, cb, imageIndex);
+        }
+    } else {
+        if (drawUI) drawUIOverlay(ctx, cam, in);
+        vkCmdEndRenderPass(cb);
     }
-
-    vkCmdEndRenderPass(cb);
 
     // 截图拷贝（pass 之后，图像处于 PRESENT_SRC 布局）
     bool takeShot = !pendingShot_.empty() && !shotTaken_;
@@ -1281,7 +1298,8 @@ void Renderer::drawUIOverlay(VkCtx& ctx, const Camera& cam, Input& in) {
     const size_t uiCount = std::min(quads.size(), kMaxUIVerts);
     if (uiCount) memcpy(uiMap_[curFrame_], quads.data(), uiCount * sizeof(UIVertex));
     VkCommandBuffer cb = ctx.cmds[curFrame_];
-    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, uiPipe_);
+    // UI 显示空间段里要用专门挂在 UNORM 图上的那条管线
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, uiPipeUI_ ? uiPipeUI_ : uiPipe_);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, uiLayout_, 0, 1, &uiSet_[curFrame_], 0, nullptr);
     VkBuffer ub = uiBuf_[curFrame_].b;
     VkDeviceSize off = 0;
@@ -1326,6 +1344,7 @@ void Renderer::shutdown(VkCtx& ctx) {
     if (waterPipe_) vkDestroyPipeline(ctx.device, waterPipe_, nullptr);
     if (skyPipe_) vkDestroyPipeline(ctx.device, skyPipe_, nullptr);
     if (uiPipe_) vkDestroyPipeline(ctx.device, uiPipe_, nullptr);
+    if (uiPipeUI_) vkDestroyPipeline(ctx.device, uiPipeUI_, nullptr);
     if (entityPipe_) vkDestroyPipeline(ctx.device, entityPipe_, nullptr);
     if (terrainLayout_) vkDestroyPipelineLayout(ctx.device, terrainLayout_, nullptr);
     if (skyLayout_) vkDestroyPipelineLayout(ctx.device, skyLayout_, nullptr);
@@ -1340,6 +1359,7 @@ void Renderer::shutdown(VkCtx& ctx) {
     pool_ = VK_NULL_HANDLE;
     terrainDSL_ = uiDSL_ = skyDSL_ = VK_NULL_HANDLE;
     terrainPipe_ = waterPipe_ = skyPipe_ = uiPipe_ = entityPipe_ = VK_NULL_HANDLE;
+    uiPipeUI_ = VK_NULL_HANDLE;
     terrainLayout_ = skyLayout_ = uiLayout_ = VK_NULL_HANDLE;
     atlasView_ = VK_NULL_HANDLE;
     atlasSampler_ = atlasNearSampler_ = VK_NULL_HANDLE;

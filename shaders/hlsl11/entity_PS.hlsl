@@ -10,14 +10,18 @@ cbuffer Ubo : register(b0) {
 Texture2D<float4> atlas : register(t0);
 SamplerState atlasSamp : register(s0);
 struct PSIn {
-    float4 params : TEXCOORD1;
-    float4 rect : TEXCOORD2;
-    float wrap : TEXCOORD3;
+    float4 params : TEXCOORD0;
+    float4 extra : TEXCOORD1;
 };
 float4 PSMain(PSIn v) : SV_Target {
-    float2 uv = v.params.xy;
-    float shade = v.params.z;
-    float dist = v.params.w;
+    float2 tileUV = v.params.xy;
+    uint tex = (uint)v.params.z;
+    float shade = pow(saturate(v.params.w / 255.0), 2.2);
+    float dist = v.extra.x;
+    float wrap = v.extra.y;
+    float4 r = tileRect[tex];
+    float2 px = r.xy + tileUV * r.zw / 16.0;
+    float2 uv = px / float2(misc.y, misc.z);
     float4 c = atlas.Sample(atlasSamp, uv);
     if (c.a < 0.3) discard;
     float3 col = c.rgb * shade * day.x;

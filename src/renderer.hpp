@@ -91,6 +91,7 @@ private:
     VkPipeline waterPipe_ = VK_NULL_HANDLE;
     VkPipeline skyPipe_ = VK_NULL_HANDLE;
     VkPipeline uiPipe_ = VK_NULL_HANDLE;
+    VkPipeline uiPipeUI_ = VK_NULL_HANDLE;  // 同一个 UI 着色器，挂在 UI 显示空间那张 UNORM 图上的版本
     VkPipeline entityPipe_ = VK_NULL_HANDLE;  // 实体盒模型管线（不剔面，写深度）
 
     VkImage atlasImage_ = VK_NULL_HANDLE;

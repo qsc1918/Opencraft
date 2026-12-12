@@ -49,6 +49,16 @@ struct VkCtx {
     VkRenderPass renderPass = VK_NULL_HANDLE;
     std::vector<VkFramebuffer> framebuffers;
 
+    // UI 的"显示空间"绘制段（只在 Vulkan 后端用：sRGB 帧缓冲标量混合会把半透明 UI
+    // 算浅，这里把画面原样拷进一张 UNORM 图、画完 UI 再拷回去，硬件就按显示值混合了）。
+    // 逐交换链图像各一份，避免两个在飞帧共用一个中间图。
+    VkRenderPass uiPass = VK_NULL_HANDLE;
+    VkFormat uiFormat = VK_FORMAT_B8G8R8A8_UNORM;
+    std::vector<VkImage> uiImages;
+    std::vector<VkDeviceMemory> uiMems;
+    std::vector<VkImageView> uiViews;
+    std::vector<VkFramebuffer> uiFramebuffers;
+
     VkCommandPool cmdPool = VK_NULL_HANDLE;
     // 每个在飞帧一个命令缓冲。渲染器与菜单每槽提交一帧，
     // 槽 N 的栅栏发出后才重置该槽（见 acquireNext），
@@ -114,3 +124,15 @@ void gfxD3D12Shutdown(VkCtx& ctx);
 void gfxD3D9Shutdown(VkCtx& ctx);
 extern bool g_gfxUseEGL;
 uint32_t& GfxSkyTriangle();
+
+// UI 的"显示空间"绘制段：进这段之后画的 UI 半透明混合按显示值算（与老 GL 档一致），
+// 出这段再合回交换链。返回 false 表示这个后端/这台机器做不了，调用方就别画 UI。
+bool gfxUISpaceActive(VkCtx& ctx);
+bool gfxUISpaceBegin(VkCtx& ctx, VkCommandBuffer cb, uint32_t imageIndex);
+void gfxUISpaceEnd(VkCtx& ctx, VkCommandBuffer cb, uint32_t imageIndex);
+// 各后端自己的实现（派发见 gfx_dispatch.cpp）
+bool gfxVkUISpaceBegin(VkCtx& ctx, VkCommandBuffer cb, uint32_t imageIndex);
+void gfxVkUISpaceEnd(VkCtx& ctx, VkCommandBuffer cb, uint32_t imageIndex);
+bool gfxD3D11UISpaceActive();
+bool gfxD3D11UISpaceBegin();
+void gfxD3D11UISpaceEnd();

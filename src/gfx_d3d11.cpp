@@ -53,6 +53,11 @@ ID3D11RenderTargetView* g_renderRtv = nullptr;
 ID3D11Texture2D* g_depthTex = nullptr;
 ID3D11DepthStencilView* g_dsv = nullptr;
 ID3D11Texture2D* g_readback = nullptr;
+// UI 显示空间段用：一张 TYPELESS 的离屏纹理，配 UNORM 视图。绑它画 UI 时混合
+// 就发生在显示空间，和 Vulkan/老 GL 档的结果一致。TYPELESS 是为了跟 sRGB 那张
+// 离屏纹理互相拷贝（同族格式，允许不转换地原样搬字节）。
+ID3D11Texture2D* g_uiTex = nullptr;
+ID3D11RenderTargetView* g_uiRtv = nullptr;
 ID3D11Buffer* g_originBuffer = nullptr;
 ID3D11Buffer* g_uboSmall = nullptr;
 ID3D11Buffer* g_uboTiles = nullptr;
@@ -60,6 +65,7 @@ VkCtx* g_ctx = nullptr;
 D3D_FEATURE_LEVEL g_featureLevel = D3D_FEATURE_LEVEL_11_0;
 bool g_initialized = false;
 bool g_firstFrameDone = false;
+int g_frameSerial = 0;   // 每次 render pass 递增，用于每帧最多上传或转换一次
 uint64_t g_nextHandle = 0x1000;
 VkImage g_swapImageHandle = VK_NULL_HANDLE;
 VkPipeline g_boundPipeline = VK_NULL_HANDLE;
@@ -81,11 +87,7 @@ struct BufferRec {
     VkBufferUsageFlags usage = 0;
     bool uploaded = false;
     bool dynamic = false;
-    ID3D11Buffer* floatGpu = nullptr;
-    ID3D11Buffer* floatIndexGpu = nullptr;
-    size_t vertexBytes = 0;
-    bool converted = false;
-    uint8_t signature[32] = {};
+    int lastUploadFrame = -1;
 };
 struct MemRec {
     size_t size = 0;
@@ -116,7 +118,8 @@ struct PipelineRec {
     ID3D11BlendState* blend = nullptr;
     ID3D11DepthStencilState* depth = nullptr;
     ID3D11RasterizerState* raster = nullptr;
-    int kind = 0; // 0=天空 1=整数顶点 2=UI
+    int kind = 0;
+    std::string name; // 0=天空 1=整数顶点 2=UI
 };
 
 std::unordered_map<uint64_t, BufferRec> g_buffers;
@@ -155,6 +158,8 @@ DXGI_FORMAT ToDxgi(VkFormat f, bool srgb) {
 void ReleaseSwapTargets() {
     if (g_context) g_context->OMSetRenderTargets(0, nullptr, nullptr);
     if (g_rtv) { g_rtv->Release(); g_rtv = nullptr; }
+    if (g_uiRtv) { g_uiRtv->Release(); g_uiRtv = nullptr; }
+    if (g_uiTex) { g_uiTex->Release(); g_uiTex = nullptr; }
     if (g_renderRtv) { g_renderRtv->Release(); g_renderRtv = nullptr; }
     if (g_renderTex) { g_renderTex->Release(); g_renderTex = nullptr; }
     if (g_dsv) { g_dsv->Release(); g_dsv = nullptr; }
@@ -182,6 +187,24 @@ bool RecreateTargets(int w, int h) {
     rtd.Usage = D3D11_USAGE_DEFAULT;
     if (FAILED(g_device->CreateTexture2D(&rtd, nullptr, &g_renderTex))) return false;
     if (FAILED(g_device->CreateRenderTargetView(g_renderTex, nullptr, &g_renderRtv))) return false;
+    // UI 显示空间段的目标：TYPELESS 纹理 + UNORM 视图。sRGB 视图上做半透明混合会被
+    // 硬件解到线性空间，UI 面板比原版浅；UNORM 视图就是显示空间混合。
+    D3D11_TEXTURE2D_DESC utd = rtd;
+    utd.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    utd.BindFlags = D3D11_BIND_RENDER_TARGET;
+    if (FAILED(g_device->CreateTexture2D(&utd, nullptr, &g_uiTex))) {
+        g_uiTex = nullptr;
+        fprintf(stderr, "[d3d11] UI 显示空间纹理创建失败，UI 只能画在 sRGB 目标上\n");
+    } else {
+        D3D11_RENDER_TARGET_VIEW_DESC urd = {};
+        urd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        urd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+        urd.Texture2D.MipSlice = 0;
+        if (FAILED(g_device->CreateRenderTargetView(g_uiTex, &urd, &g_uiRtv))) {
+            g_uiRtv = nullptr;
+            fprintf(stderr, "[d3d11] UI 的 UNORM 视图创建失败，UI 只能画在 sRGB 目标上\n");
+        }
+    }
 
     D3D11_TEXTURE2D_DESC dd = {};
     dd.Width = (UINT)std::max(1, w);
@@ -211,53 +234,21 @@ bool RecreateTargets(int w, int h) {
 void UploadBuffer(VkBuffer handle) {
     BufferRec* b = Find(g_buffers, (uint64_t)handle);
     if (!b || !b->gpu || b->cpu.empty()) return;
-    if (b->uploaded && !b->dynamic) return;
-    g_context->UpdateSubresource(b->gpu, 0, nullptr, b->cpu.data(), (UINT)b->cpu.size(), 0);
+    // 区块缓冲会从对象池复用并原地改写 CPU 副本，渲染层不会调用 Unmap 通知后端，
+    // 因此顶点/索引缓冲不能按"已上传"跳过，否则复用后画的是上一块区块的几何。
+    bool per_frame = (b->usage & (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT)) != 0;
+    if (per_frame) {
+        // 同一帧内同一缓冲只绑一次，重复上传纯属浪费；跨帧必须重传（对象池会原地改写内容）。
+        if (b->lastUploadFrame == g_frameSerial) return;
+        b->lastUploadFrame = g_frameSerial;
+    } else if (b->uploaded && !b->dynamic) {
+        return;
+    }
+    // 常量缓冲的 UpdateSubresource 必须把 RowPitch/DepthPitch 传 0，
+    // 传 ByteWidth 会让调用失败且无错误码，着色器读到的数据全为 0。
+    UINT row_pitch = (b->usage & VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) ? 0u : (UINT)b->cpu.size();
+    g_context->UpdateSubresource(b->gpu, 0, nullptr, b->cpu.data(), row_pitch, 0);
     b->uploaded = true;
-}
-
-// D3D11 对整数顶点属性在部分驱动上表现不一致，这里按 GL 老设备档的做法转换成浮点属性。
-void EnsureFloatFormat(BufferRec* br, size_t vertex_bytes) {
-    if (!br || vertex_bytes == 0 || vertex_bytes > br->cpu.size() || vertex_bytes % 12 != 0) return;
-    size_t sig_bytes = std::min<size_t>(32, br->cpu.size());
-    if (br->converted && br->vertexBytes == vertex_bytes &&
-        memcmp(br->cpu.data(), br->signature, sig_bytes) == 0) return;
-    if (br->floatGpu) { br->floatGpu->Release(); br->floatGpu = nullptr; }
-    if (br->floatIndexGpu) { br->floatIndexGpu->Release(); br->floatIndexGpu = nullptr; }
-    size_t count = vertex_bytes / 12;
-    std::vector<float> verts(count * 8);
-    for (size_t i = 0; i < count; i++) {
-        const uint8_t* src = br->cpu.data() + i * 12;
-        int16_t x, y, z, w;
-        memcpy(&x, src, 2); memcpy(&y, src + 2, 2);
-        memcpy(&z, src + 4, 2); memcpy(&w, src + 6, 2);
-        float* dst = verts.data() + i * 8;
-        dst[0] = (float)x; dst[1] = (float)y; dst[2] = (float)z; dst[3] = (float)w;
-        dst[4] = (float)src[8]; dst[5] = (float)src[9];
-        dst[6] = (float)src[10]; dst[7] = (float)src[11];
-    }
-    D3D11_BUFFER_DESC bd = {};
-    bd.Usage = D3D11_USAGE_DEFAULT;
-    bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-    bd.ByteWidth = (UINT)std::max<size_t>(32, verts.size() * sizeof(float));
-    D3D11_SUBRESOURCE_DATA sd = {};
-    sd.pSysMem = verts.data();
-    if (FAILED(g_device->CreateBuffer(&bd, &sd, &br->floatGpu))) return;
-    size_t index_bytes = br->cpu.size() - vertex_bytes;
-    if (index_bytes) {
-        bd.BindFlags = D3D11_BIND_INDEX_BUFFER;
-        bd.ByteWidth = (UINT)index_bytes;
-        sd.pSysMem = br->cpu.data() + vertex_bytes;
-        if (FAILED(g_device->CreateBuffer(&bd, &sd, &br->floatIndexGpu))) {
-            br->floatGpu->Release();
-            br->floatGpu = nullptr;
-            return;
-        }
-    }
-    br->vertexBytes = vertex_bytes;
-    br->converted = true;
-    memset(br->signature, 0, sizeof(br->signature));
-    memcpy(br->signature, br->cpu.data(), sig_bytes);
 }
 
 UINT BindFlags(VkBufferUsageFlags usage) {
@@ -327,18 +318,29 @@ void ApplyDescriptorSet() {
         cb = br ? br->gpu : nullptr;
     }
     g_boundUBO = cb;
+    // VS 与 PS 共用同一份完整 UBO（b0）：着色器里都是同一个 cbuffer 布局，
+    // 不再拆成两个常量缓冲，避免拆分后 b1 数据在顶点阶段拿不到。
     BufferRec* ubr = Find(g_buffers, (uint64_t)(b0 == set->buffers.end() ? 0 : b0->second));
-    ID3D11Buffer* vsCb = g_uboSmall;
-    if (ubr && ubr->cpu.size() >= 112) g_context->UpdateSubresource(vsCb, 0, nullptr, ubr->cpu.data(), 0, 0);
+    ID3D11Buffer* vsCb = cb;
+    if (ubr && !ubr->cpu.empty()) {
+        if (!cb) {
+            if (ubr->cpu.size() > 112) {
+                if (g_uboSmall) g_uboSmall->Release();
+                D3D11_BUFFER_DESC bd = {};
+                bd.Usage = D3D11_USAGE_DEFAULT;
+                bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+                bd.ByteWidth = (UINT)((ubr->cpu.size() + 15) & ~15u);
+                if (FAILED(g_device->CreateBuffer(&bd, nullptr, &g_uboSmall))) return;
+            }
+            vsCb = g_uboSmall;
+            g_context->UpdateSubresource(vsCb, 0, nullptr, ubr->cpu.data(), 0, 0);
+        }
+    }
     g_context->VSSetConstantBuffers(0, 1, &vsCb);
-    ID3D11Buffer* tilesCb = g_uboTiles;
-    if (ubr && ubr->cpu.size() >= 2192) g_context->UpdateSubresource(tilesCb, 0, nullptr, ubr->cpu.data() + 144, 2048, 0);
-    g_context->VSSetConstantBuffers(1, 1, &tilesCb);
     g_context->PSSetConstantBuffers(0, 1, &cb);
-    g_context->PSSetConstantBuffers(1, 1, &cb);
     if (pipe->kind != 0) {
         ID3D11Buffer* origin = g_originBuffer;
-        g_context->VSSetConstantBuffers(2, 1, &origin);
+        g_context->VSSetConstantBuffers(1, 1, &origin);
     }
 
     ID3D11ShaderResourceView* srvs[2] = {};
@@ -402,6 +404,9 @@ bool SetupContext(VkCtx& ctx, Window& win, int w, int h, IDXGIAdapter* adapter) 
     }
     g_ctx = &ctx;
     ctx.extent = {(uint32_t)w, (uint32_t)h};
+    // 渲染层按这个上限决定要不要给图集采样器开各向异性；这里不填就会是 0，
+    // 采样器退回三线性，斜视水面会和 Vulkan 挑到不同 mip。
+    ctx.props.limits.maxSamplerAnisotropy = 16.0f;
     if (!InitTargets()) return false;
     ctx.useGL = true;
     ctx.ok = true;
@@ -439,6 +444,12 @@ VkResult CreateImage(VkDevice, const VkImageCreateInfo* ci, const VkAllocationCa
     td.SampleDesc.Count = 1;
     td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    if (rec.mips > 1) {
+        // GenerateMips 要求渲染目标 + GENERATE_MIPS，否则调用是空操作，
+        // 1 级以上的 mip 全为零（黑且 alpha=0），远处地形会整片被 discard。
+        td.BindFlags |= D3D11_BIND_RENDER_TARGET;
+        td.MiscFlags |= D3D11_RESOURCE_MISC_GENERATE_MIPS;
+    }
     HRESULT hr = g_device->CreateTexture2D(&td, nullptr, &rec.tex);
     if (FAILED(hr)) { fprintf(stderr, "[d3d11] 纹理创建失败: 0x%x (%dx%d mips=%u fmt=%d)\n", (unsigned)hr, rec.w, rec.h, rec.mips, (int)rec.format); return VK_ERROR_OUT_OF_HOST_MEMORY; }
     D3D11_SHADER_RESOURCE_VIEW_DESC vd = {};
@@ -550,13 +561,21 @@ void DestroyPipeline(VkDevice, VkPipeline p, const VkAllocationCallbacks*) {
 VkResult CreateSampler(VkDevice, const VkSamplerCreateInfo* ci, const VkAllocationCallbacks*, VkSampler* out) {
     D3D11_SAMPLER_DESC sd = {};
     sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-    sd.Filter = ci->magFilter == VK_FILTER_NEAREST ? D3D11_FILTER_MIN_MAG_MIP_POINT : D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-    if (ci->magFilter == VK_FILTER_NEAREST && ci->minFilter == VK_FILTER_LINEAR)
-        sd.Filter = D3D11_FILTER_MIN_LINEAR_MAG_MIP_POINT;
-    if (ci->minFilter == VK_FILTER_NEAREST && ci->mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR)
-        sd.Filter = D3D11_FILTER_MIN_MAG_POINT_MIP_LINEAR;
-    sd.MaxAnisotropy = ci->anisotropyEnable ? (UINT)std::min(16.0f, ci->maxAnisotropy) : 1;
-    if (sd.MaxAnisotropy > 1) sd.Filter = D3D11_FILTER_ANISOTROPIC;
+    // 各向异性必须和 Vulkan 侧对齐，否则斜着看的大片水面/地面在两个后端会挑到不同的
+    // mip，同一条水面能差出十来个色阶（水面 18% 像素不一致就是这么来的）。
+    const bool aniso = ci->anisotropyEnable != VK_FALSE && ci->maxAnisotropy > 1.0f;
+    if (aniso) {
+        sd.Filter = D3D11_FILTER_ANISOTROPIC;
+        sd.MaxAnisotropy = (UINT)(ci->maxAnisotropy < 16.0f ? ci->maxAnisotropy : 16.0f);
+        if (sd.MaxAnisotropy < 2) sd.MaxAnisotropy = 2;
+    } else {
+        sd.Filter = ci->magFilter == VK_FILTER_NEAREST ? D3D11_FILTER_MIN_MAG_MIP_POINT : D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        if (ci->magFilter == VK_FILTER_NEAREST && ci->minFilter == VK_FILTER_LINEAR)
+            sd.Filter = D3D11_FILTER_MIN_LINEAR_MAG_MIP_POINT;
+        if (ci->minFilter == VK_FILTER_NEAREST && ci->mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR)
+            sd.Filter = D3D11_FILTER_MIN_MAG_POINT_MIP_LINEAR;
+        sd.MaxAnisotropy = 1;
+    }
     sd.MinLOD = ci->minLod;
     sd.MaxLOD = ci->maxLod;
     sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
@@ -613,7 +632,8 @@ void CmdCopyImageToBuffer(VkCommandBuffer, VkImage img, VkImageLayout, VkBuffer 
     g_context->OMSetRenderTargets(0, nullptr, nullptr);
     g_context->CopyResource(g_readback, g_renderTex);
     D3D11_MAPPED_SUBRESOURCE map = {};
-    if (FAILED(g_context->Map(g_readback, 0, D3D11_MAP_READ, 0, &map))) return;
+    HRESULT hrMap = g_context->Map(g_readback, 0, D3D11_MAP_READ, 0, &map);
+    if (FAILED(hrMap)) return;
     const uint8_t* src = (const uint8_t*)map.pData;
     for (int y = 0; y < h; y++) {
         const uint8_t* row = src + (size_t)y * map.RowPitch;
@@ -679,12 +699,9 @@ void CmdBindVertexBuffers(VkCommandBuffer, uint32_t first, uint32_t n, const VkB
     BufferRec* br = Find(g_buffers, (uint64_t)bs[0]);
     if (!br || !br->gpu) return;
     PipelineRec* pipe = Find(g_pipelines, (uint64_t)g_boundPipeline);
+    // 地形/水面/实体都是 12 字节整数顶点，UI 是 32 字节浮点顶点。
     UINT stride = pipe && pipe->kind == 2 ? 32 : 12;
     ID3D11Buffer* buf = br->gpu;
-    if (pipe && pipe->kind == 1 && !(br->usage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT)) {
-        EnsureFloatFormat(br, br->size);
-        if (br->floatGpu) { buf = br->floatGpu; stride = 32; }
-    }
     UINT offset = offs ? (UINT)offs[0] : 0;
     g_context->IASetVertexBuffers(first, 1, &buf, &stride, &offset);
 }
@@ -692,29 +709,14 @@ void CmdBindIndexBuffer(VkCommandBuffer, VkBuffer b, VkDeviceSize off, VkIndexTy
     UploadBuffer(b);
     BufferRec* br = Find(g_buffers, (uint64_t)b);
     if (!br || !br->gpu) return;
-    if (br->usage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT) {
-        EnsureFloatFormat(br, (size_t)off);
-        if (br->floatGpu) {
-            BufferRec* vbr = Find(g_buffers, (uint64_t)g_boundVBHandle);
-            if (vbr) {
-                UINT stride = 32;
-                UINT zero = 0;
-                ID3D11Buffer* vb = vbr->floatGpu ? vbr->floatGpu : vbr->gpu;
-                g_context->IASetVertexBuffers(0, 1, &vb, &stride, &zero);
-            }
-            if (br->floatIndexGpu) {
-                g_context->IASetIndexBuffer(br->floatIndexGpu,
-                    t == VK_INDEX_TYPE_UINT16 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT, 0);
-                return;
-            }
-        }
-    }
     g_context->IASetIndexBuffer(br->gpu,
         t == VK_INDEX_TYPE_UINT16 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT, (UINT)off);
 }
 void CmdPushConstants(VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags, uint32_t, uint32_t size, const void* data) {
     if (!g_originBuffer || size < 16) return;
-    g_context->UpdateSubresource(g_originBuffer, 0, nullptr, data, 16, 0);
+    // 常量缓冲的 UpdateSubresource 必须把 RowPitch/DepthPitch 传 0，
+    // 传 16 会让调用失败且没有错误码，区块原点会一直是 (0,0,0)、全部叠在原点。
+    g_context->UpdateSubresource(g_originBuffer, 0, nullptr, data, 0, 0);
 }
 void CmdDraw(VkCommandBuffer, uint32_t vc, uint32_t, uint32_t first, uint32_t) {
     g_context->Draw(vc, first);
@@ -800,6 +802,7 @@ VkPipeline MakePipeline(VkCtx&, VkRenderPass, VkPipelineLayout,
     }
     PipelineRec rec;
     rec.kind = ClassifyShader(vbase);
+    rec.name = vbase;
     if (FAILED(g_device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &rec.vs)) ||
         FAILED(g_device->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &rec.ps))) {
         vsBlob->Release(); psBlob->Release();
@@ -809,8 +812,10 @@ VkPipeline MakePipeline(VkCtx&, VkRenderPass, VkPipelineLayout,
         D3D11_INPUT_ELEMENT_DESC elems[3];
         UINT count = 0;
         if (rec.kind == 1) {
-            elems[0] = {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0};
-            elems[1] = {"TEXCOORD", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0};
+            // TerrainVertex：int16 x,y,z,w（8 字节）+ u,v,tex,shade（4 字节），
+            // 直接用整数属性读取，不做 CPU 侧浮点转换。
+            elems[0] = {"POSITION", 0, DXGI_FORMAT_R16G16B16A16_SINT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0};
+            elems[1] = {"TEXCOORD", 0, DXGI_FORMAT_R8G8B8A8_UINT, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0};
             count = 2;
         } else {
             elems[0] = {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0};
@@ -908,14 +913,25 @@ void RegisterTable() {
 
 } // namespace
 
-bool gfxD3D11Init(VkCtx& ctx, Window& win, int w, int h) {
-    // 原生 D3D11 后端尚未通过画面验证，常规路径先走 ANGLE 的 D3D11 上下文。
-    // 设 OPENCRAFT_D3D11_NATIVE=1 才会尝试下面尚未完成的原生实现。
-    if (!std::getenv("OPENCRAFT_D3D11_NATIVE")) {
-        if (!gfxAngleInit(ctx, win, w, h)) return false;
-        printf("[d3d11] 使用 ANGLE 的 D3D11 后端\n");
-        return true;
-    }
+// UI 的显示空间段：换成同一张离屏纹理的 UNORM 视图接着画，画完换回 sRGB 视图。
+// 段里不动深度（UI 不测深度），视口与裁剪范围沿用主 pass 的。
+bool gfxD3D11UISpaceActive() { return g_initialized && g_uiRtv && g_uiTex && g_renderTex; }
+bool gfxD3D11UISpaceBegin() {
+    if (!gfxD3D11UISpaceActive()) return false;
+    g_context->OMSetRenderTargets(0, nullptr, nullptr);
+    // 场景已经画进 sRGB 那张，整张搬过来再按显示空间继续画。
+    g_context->CopyResource(g_uiTex, g_renderTex);
+    g_context->OMSetRenderTargets(1, &g_uiRtv, nullptr);
+    return true;
+}
+void gfxD3D11UISpaceEnd() {
+    if (!gfxD3D11UISpaceActive()) return;
+    g_context->OMSetRenderTargets(0, nullptr, nullptr);
+    g_context->CopyResource(g_renderTex, g_uiTex);
+    g_context->OMSetRenderTargets(1, &g_renderRtv, g_dsv);
+}
+
+static bool D3D11InitNative(VkCtx& ctx, Window& win, int w, int h) {
     if (!LoadProcs()) return false;
     IDXGIFactory1* factory = nullptr;
     if (FAILED(g_createFactory(kIidFactory1, (void**)&factory))) {
@@ -990,10 +1006,6 @@ void gfxD3D11Shutdown(VkCtx& ctx) {
     }
     g_buffers.clear(); g_mems.clear(); g_images.clear(); g_samplers.clear();
     g_sets.clear(); g_pipelines.clear(); g_views.clear();
-    for (auto& kv : g_buffers) {
-        if (kv.second.floatGpu) kv.second.floatGpu->Release();
-        if (kv.second.floatIndexGpu) kv.second.floatIndexGpu->Release();
-    }
     if (g_originBuffer) g_originBuffer->Release();
     if (g_uboSmall) g_uboSmall->Release();
     if (g_uboTiles) g_uboTiles->Release();
@@ -1012,4 +1024,13 @@ void gfxD3D11Shutdown(VkCtx& ctx) {
     ctx.useGL = false;
     g_gfxUseGL = false;
     g_gfxBackend = GfxBackend::Vulkan;
+}
+
+// 对外入口：原生实现起不来时（很老的显卡/驱动、缺 d3dcompiler 等）退回 ANGLE 的
+// D3D11 上下文，保证 --renderer d3d11 仍然能出画面，而不是直接失败。
+bool gfxD3D11Init(VkCtx& ctx, Window& win, int w, int h) {
+    if (D3D11InitNative(ctx, win, w, h)) return true;
+    gfxD3D11Shutdown(ctx);
+    fprintf(stderr, "[d3d11] 原生后端初始化失败，回退 ANGLE 的 D3D11 上下文\n");
+    return gfxAngleInit(ctx, win, w, h);
 }

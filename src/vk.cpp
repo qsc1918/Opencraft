@@ -392,6 +392,51 @@ bool VkCtx::init(Window& win, int w, int h) {
         return false;
     }
 
+    // UI 的"显示空间"通道：颜色附件是一张 UNORM 副本，进场前把交换链图像原样拷进来
+    //（loadOp=LOAD，场景像素保留），画完再拷回去。sRGB 目标上做半透明混合会被硬件
+    // 解到线性空间，UI 面板比原版浅一截；换个 UNORM 目标就回到显示空间混合。
+    // 交换链不是 sRGB 格式时不建，UI 照旧画在主通道里，行为不变。
+    if (swapFormat == VK_FORMAT_B8G8R8A8_SRGB || swapFormat == VK_FORMAT_R8G8B8A8_SRGB) {
+        uiFormat = (swapFormat == VK_FORMAT_B8G8R8A8_SRGB) ? VK_FORMAT_B8G8R8A8_UNORM
+                                                          : VK_FORMAT_R8G8B8A8_UNORM;
+        VkAttachmentDescription ua = {};
+        ua.format = uiFormat;
+        ua.samples = VK_SAMPLE_COUNT_1_BIT;
+        ua.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        ua.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        ua.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        ua.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        ua.initialLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        ua.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+
+        VkAttachmentReference ur = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription us = {};
+        us.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        us.colorAttachmentCount = 1;
+        us.pColorAttachments = &ur;
+
+        VkSubpassDependency ud = {};
+        ud.srcSubpass = VK_SUBPASS_EXTERNAL;
+        ud.dstSubpass = 0;
+        ud.srcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        ud.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        ud.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        ud.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+        VkRenderPassCreateInfo upi = {};
+        upi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        upi.attachmentCount = 1;
+        upi.pAttachments = &ua;
+        upi.subpassCount = 1;
+        upi.pSubpasses = &us;
+        upi.dependencyCount = 1;
+        upi.pDependencies = &ud;
+        if (vkCreateRenderPass(device, &upi, nullptr, &uiPass) != VK_SUCCESS) {
+            uiPass = VK_NULL_HANDLE;
+            fprintf(stderr, "[vk] UI 显示空间通道创建失败，UI 将继续画在主通道上\n");
+        }
+    }
+
     VkCommandPoolCreateInfo cpci = {};
     cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
     cpci.queueFamilyIndex = graphicsFamily;
@@ -467,6 +512,14 @@ void VkCtx::selectSwapFormat() {
 
 void VkCtx::destroySwapchainObjects() {
     vkDeviceWaitIdle(device);
+    for (auto fb : uiFramebuffers) vkDestroyFramebuffer(device, fb, nullptr);
+    uiFramebuffers.clear();
+    for (auto v : uiViews) vkDestroyImageView(device, v, nullptr);
+    uiViews.clear();
+    for (auto i : uiImages) vkDestroyImage(device, i, nullptr);
+    uiImages.clear();
+    for (auto m : uiMems) vkFreeMemory(device, m, nullptr);
+    uiMems.clear();
     for (auto fb : framebuffers) vkDestroyFramebuffer(device, fb, nullptr);
     framebuffers.clear();
     for (auto v : swapViews) vkDestroyImageView(device, v, nullptr);
@@ -541,7 +594,8 @@ bool VkCtx::recreateSwapchain(int w, int h) {
     sci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     sci.imageExtent = extent;
     sci.imageArrayLayers = 1;
-    sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     sci.preTransform = caps.currentTransform;
     sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     sci.presentMode = vsync ? VK_PRESENT_MODE_FIFO_KHR : VK_PRESENT_MODE_IMMEDIATE_KHR;
@@ -569,6 +623,88 @@ bool VkCtx::recreateSwapchain(int w, int h) {
     }
 
     createDepth();
+
+    // UI 显示空间段的中间图：每张交换链图像配一张，格式是 UNORM（跟交换链同宽同高，
+    // 方便整图拷贝）。失败就整体放弃这一段，UI 退回主通道。
+    if (uiPass) {
+        bool okUI = true;
+        for (size_t i = 0; i < swapImages.size() && okUI; i++) {
+            VkImage uimg = VK_NULL_HANDLE;
+            VkDeviceMemory umem = VK_NULL_HANDLE;
+            VkImageView uview = VK_NULL_HANDLE;
+            VkFramebuffer ufb = VK_NULL_HANDLE;
+
+            VkImageCreateInfo ici = {};
+            ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ici.imageType = VK_IMAGE_TYPE_2D;
+            ici.format = uiFormat;
+            ici.extent = {extent.width, extent.height, 1};
+            ici.mipLevels = 1;
+            ici.arrayLayers = 1;
+            ici.samples = VK_SAMPLE_COUNT_1_BIT;
+            ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+            ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                        VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            okUI = vkCreateImage(device, &ici, nullptr, &uimg) == VK_SUCCESS;
+
+            if (okUI) {
+                VkMemoryRequirements mr;
+                vkGetImageMemoryRequirements(device, uimg, &mr);
+                VkMemoryAllocateInfo ai = {};
+                ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+                ai.allocationSize = mr.size;
+                ai.memoryTypeIndex = findMemoryType(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                okUI = ai.memoryTypeIndex != UINT32_MAX &&
+                       vkAllocateMemory(device, &ai, nullptr, &umem) == VK_SUCCESS;
+                if (okUI) okUI = vkBindImageMemory(device, uimg, umem, 0) == VK_SUCCESS;
+            }
+            if (okUI) {
+                VkImageViewCreateInfo vci = {};
+                vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+                vci.image = uimg;
+                vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                vci.format = uiFormat;
+                vci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                vci.subresourceRange.levelCount = 1;
+                vci.subresourceRange.layerCount = 1;
+                okUI = vkCreateImageView(device, &vci, nullptr, &uview) == VK_SUCCESS;
+            }
+            if (okUI) {
+                VkFramebufferCreateInfo fci = {};
+                fci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+                fci.renderPass = uiPass;
+                fci.width = extent.width;
+                fci.height = extent.height;
+                fci.layers = 1;
+                fci.attachmentCount = 1;
+                fci.pAttachments = &uview;
+                okUI = vkCreateFramebuffer(device, &fci, nullptr, &ufb) == VK_SUCCESS;
+            }
+            if (okUI) {
+                uiImages.push_back(uimg);
+                uiMems.push_back(umem);
+                uiViews.push_back(uview);
+                uiFramebuffers.push_back(ufb);
+            } else {
+                if (ufb) vkDestroyFramebuffer(device, ufb, nullptr);
+                if (uview) vkDestroyImageView(device, uview, nullptr);
+                if (uimg) vkDestroyImage(device, uimg, nullptr);
+                if (umem) vkFreeMemory(device, umem, nullptr);
+            }
+        }
+        if (!okUI) {
+            fprintf(stderr, "[vk] UI 显示空间中间图创建失败，UI 继续画在主通道上\n");
+            for (auto fb : uiFramebuffers) vkDestroyFramebuffer(device, fb, nullptr);
+            uiFramebuffers.clear();
+            for (auto v : uiViews) vkDestroyImageView(device, v, nullptr);
+            uiViews.clear();
+            for (auto i : uiImages) vkDestroyImage(device, i, nullptr);
+            uiImages.clear();
+            for (auto m : uiMems) vkFreeMemory(device, m, nullptr);
+            uiMems.clear();
+        }
+    }
 
     for (size_t i = 0; i < swapImages.size(); i++) {
         VkFramebufferCreateInfo fci = {};
@@ -629,6 +765,8 @@ void VkCtx::shutdown() {
     destroySwapchainObjects();
     destroyDepth();
     if (renderPass) vkDestroyRenderPass(device, renderPass, nullptr);
+    if (uiPass) vkDestroyRenderPass(device, uiPass, nullptr);
+    uiPass = VK_NULL_HANDLE;
     for (Frame& f : frames) {
         if (f.avail) vkDestroySemaphore(device, f.avail, nullptr);
         if (f.done) vkDestroySemaphore(device, f.done, nullptr);
@@ -645,4 +783,87 @@ void VkCtx::shutdown() {
     device = VK_NULL_HANDLE;
     instance = VK_NULL_HANDLE;
     surface = VK_NULL_HANDLE;
+}
+// ---- UI 的显示空间段（详见 vk.hpp 声明） -------------------------------------
+// 流程：交换链图像（sRGB，场景已画完）整张拷进 UNORM 中间图 → UI 在中间图上按
+// 显示空间混合 → 整张拷回交换链 → 布局还原成 PRESENT。sRGB 与 UNORM 属于同一个
+// 格式兼容族，vkCmdCopyImage 允许不转换地原样搬字节。
+static void UIBarrier(VkCommandBuffer cb, VkImage image, VkImageLayout from, VkImageLayout to,
+                      VkAccessFlags srcAccess, VkAccessFlags dstAccess,
+                      VkPipelineStageFlags srcStage, VkPipelineStageFlags dstStage) {
+    VkImageMemoryBarrier b = {};
+    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    b.srcAccessMask = srcAccess;
+    b.dstAccessMask = dstAccess;
+    b.oldLayout = from;
+    b.newLayout = to;
+    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = image;
+    b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    b.subresourceRange.levelCount = 1;
+    b.subresourceRange.layerCount = 1;
+    vkCmdPipelineBarrier(cb, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &b);
+}
+
+static void UICopyImage(VkCommandBuffer cb, VkImage src, VkImage dst, VkExtent2D extent) {
+    VkImageCopy region = {};
+    region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.srcSubresource.layerCount = 1;
+    region.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.dstSubresource.layerCount = 1;
+    region.extent = {extent.width, extent.height, 1};
+    vkCmdCopyImage(cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+}
+
+bool gfxVkUISpaceBegin(VkCtx& ctx, VkCommandBuffer cb, uint32_t imageIndex) {
+    if (!gfxUISpaceActive(ctx) || imageIndex >= ctx.uiFramebuffers.size() ||
+        imageIndex >= ctx.swapImages.size()) {
+        return false;
+    }
+    VkImage swap = ctx.swapImages[imageIndex];
+    VkImage ui = ctx.uiImages[imageIndex];
+
+    // 交换链：PRESENT_SRC → TRANSFER_SRC。中间图会被整张覆盖，所以从 UNDEFINED 起。
+    UIBarrier(cb, swap, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+              VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    UIBarrier(cb, ui, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+              0, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    UICopyImage(cb, swap, ui, ctx.extent);
+
+    // 通道的 initialLayout 就是 TRANSFER_DST，跟上面拷贝出来的布局接上了。
+    VkRenderPassBeginInfo rp = {};
+    rp.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rp.renderPass = ctx.uiPass;
+    rp.framebuffer = ctx.uiFramebuffers[imageIndex];
+    rp.renderArea.extent = ctx.extent;
+    vkCmdBeginRenderPass(cb, &rp, VK_SUBPASS_CONTENTS_INLINE);
+
+    VkViewport vp = {0.0f, 0.0f, (float)ctx.extent.width, (float)ctx.extent.height, 0.0f, 1.0f};
+    vkCmdSetViewport(cb, 0, 1, &vp);
+    VkRect2D sc = {{0, 0}, ctx.extent};
+    vkCmdSetScissor(cb, 0, 1, &sc);
+    return true;
+}
+
+void gfxVkUISpaceEnd(VkCtx& ctx, VkCommandBuffer cb, uint32_t imageIndex) {
+    if (!gfxUISpaceActive(ctx) || imageIndex >= ctx.uiFramebuffers.size()) return;
+    vkCmdEndRenderPass(cb);
+    VkImage swap = ctx.swapImages[imageIndex];
+    VkImage ui = ctx.uiImages[imageIndex];
+
+    // 通道的 finalLayout 已经是 TRANSFER_SRC，这里只补写→读的可见性。
+    UIBarrier(cb, ui, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+              VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    UIBarrier(cb, swap, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+              VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    UICopyImage(cb, ui, swap, ctx.extent);
+    UIBarrier(cb, swap, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+              VK_ACCESS_TRANSFER_WRITE_BIT, 0,
+              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
 }

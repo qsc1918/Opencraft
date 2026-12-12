@@ -12,26 +12,30 @@ SamplerState atlasSamp : register(s0);
 Texture2D<float4> atlasSharp : register(t1);
 SamplerState sharpSamp : register(s1);
 struct PSIn {
-    float4 params : TEXCOORD1;
-    float4 rect : TEXCOORD2;
-    float wrap : TEXCOORD3;
+    float4 params : TEXCOORD0;
+    float4 extra : TEXCOORD1;
 };
 float4 PSMain(PSIn v) : SV_Target {
-    float2 uv = v.params.xy;
-    float shade = v.params.z;
-    float dist = v.params.w;
+    float2 tileUV = v.params.xy;
+    uint tex = (uint)(v.params.z + 0.5);
+    float shade = pow(saturate(v.params.w / 255.0), 2.2);
+    float dist = v.extra.x;
+    float wrap = floor(v.extra.y + 0.5);
+    float4 r = tileRect[tex];
+    float2 px = r.xy + tileUV * r.zw / 16.0;
+    float2 uv = px / float2(misc.y, misc.z);
     float t = saturate((dist - texSharp.x) / max(texSharp.y - texSharp.x, 0.001));
     float4 c;
-    if (v.wrap < 0.5) {
+    if (wrap < 0.5) {
         if (t <= 0.0) c = atlasSharp.SampleLevel(sharpSamp, uv, 0);
         else if (t >= 1.0) c = atlas.Sample(atlasSamp, uv);
         else c = lerp(atlasSharp.SampleLevel(sharpSamp, uv, 0), atlas.Sample(atlasSamp, uv), t);
     } else {
         float2 atlasSize = float2(misc.y, misc.z);
-        float2 rel = uv * atlasSize - v.rect.xy;
-        if (fmod(v.wrap, 2.0) >= 1.0) rel.x = fmod(rel.x, v.rect.z);
-        if (v.wrap >= 2.0) rel.y = fmod(rel.y, v.rect.w);
-        float2 wuv = (v.rect.xy + rel) / atlasSize;
+        float2 rel = uv * atlasSize - r.xy;
+        if (fmod(wrap, 2.0) >= 1.0) rel.x = fmod(rel.x, r.z);
+        if (wrap >= 2.0) rel.y = fmod(rel.y, r.w);
+        float2 wuv = (r.xy + rel) / atlasSize;
         float2 dx = ddx(uv), dy = ddy(uv);
         c = lerp(atlasSharp.SampleGrad(sharpSamp, wuv, dx, dy), atlas.SampleGrad(atlasSamp, wuv, dx, dy), t);
     }
@@ -45,5 +49,5 @@ float4 PSMain(PSIn v) : SV_Target {
         float depth = saturate(dist / fogParams.y);
         col = lerp(col, waterCol, saturate(0.30 + depth * 0.70));
     }
-    return float4(v.params.z, v.params.w * 0.01, v.params.x, 1.0);
+    return float4(col, 1.0);
 }
