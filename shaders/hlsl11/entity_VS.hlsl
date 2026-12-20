@@ -18,7 +18,8 @@ struct VSOut {
 };
 VSOut VSMain(VSIn input) {
     VSOut o;
-    float3 p = float3(input.inPos.xyz) / 1.0;
+    // inPos 是 1/16 格的整数局部坐标，除以 16 还原为方块单位。
+    float3 p = float3(input.inPos.xyz) / 16.0;
     float3 wp = p + pcOrigin.xyz;
     o.pos = mul(viewProj, float4(wp, 1.0));
     // Mat4::perspective 的 m[5] = -f 是给 Vulkan 的 y 朝下做补偿的（GL 档靠

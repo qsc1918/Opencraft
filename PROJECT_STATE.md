@@ -124,8 +124,10 @@ Opencraft 是一个 C++20 写的单进程体素沙盒游戏，自带手写 Vulka
   MinGW 因为默认行为不同恰好没触发）。新增 `nameUtf8()` 统一取 `filename().u8string()`，
   `listSaves` 与 `saveWorld` 枚举 chunks 文件两处都改用它。以后凡是要把路径里的文件名
   变成 `std::string` 再交给 `u8()`，都必须走 `u8string()`。
-- **D3D12 / D3D9 仍是返回失败的入口占位**（已补 `#include "window.hpp"`，否则 MSVC
-  链接期会因 class/struct 修饰名不同而 LNK2019）。`auto` 顺序保持 Vulkan→GL→ANGLE。
+- **D3D12 / D3D9 原生后端（2026-12-16/17 已实现）**：`--renderer d3d12` / `--renderer d3d9`
+  直接走 `src/gfx_d3d12.cpp`（SM5.0，UPLOAD 堆直写）与 `src/gfx_d3d9.cpp`（SM3.0，
+  A16B16G16R16F 线性离屏 + encode 着色器统一编码）；D3D11 与 D3D12 共用 `shaders/hlsl11/`，
+  D3D9 用 `shaders/hlsl9/`。`auto` 顺序保持 Vulkan→GL→ANGLE（D3D 档只能显式选）。
 - **控制台中文**：Windows 入口已调用 `SetConsoleOutputCP(CP_UTF8)` / `SetConsoleCP(CP_UTF8)`，
   cmd / PowerShell / 双击运行均可正常显示中文输出。
 - **OpenGL 3.3 档**：`CreateGlContext` 原来把 `WGL_CONTEXT_MAJOR_VERSION_ARB` / `MINOR` 错写成
@@ -173,6 +175,24 @@ Opencraft 是一个 C++20 写的单进程体素沙盒游戏，自带手写 Vulka
   寻路没有门/铁栏杆等特殊节点（铁栏杆按 FENCE 处理）、没有"挖开阻挡"（BreachGoal）。
 
 ### 最近一次验证
+
+- **2026-12-17 D3D 三后端实体错乱 / 闪烁修复（本轮）**：
+  - 实体放大 16 倍：`shaders/hlsl11/entity_VS.hlsl` 写成 `/ 1.0`，`shaders/hlsl9/entity_VS.hlsl`
+    干脆没除；实体顶点是 1/16 格整数（Vulkan `entity.vert` 是 `/ 16.0`），改为 `/ 16.0`，
+    并把 hlsl9 里"坐标不再除以 16"的错误注释改正。
+  - 实体纹理采到物品图集：`hlsl11/entity_PS.hlsl` 与 `hlsl9/entity_PS.hlsl` 都拿
+    `tileUV * r.zw / 16.0` 算像素，而实体顶点的 u/v 是 0..255（地形才是 0..16），
+    少除 16 导致采到图集别的图块（剑、盔甲、心形这些物品图标）；改为 `/ 256.0`，
+    hlsl11 的贴图下标顺手改成 `(uint)(v.params.z + 0.5)`。
+  - 闪烁：D3D11 与 D3D9 的 `CmdBeginRenderPass` 从来没递增 `g_frameSerial`，
+    而 `UploadBuffer` 用"本帧已上传过就跳过"给顶点/索引缓冲去重，于是实体顶点缓冲和
+    UI 顶点缓冲只在第一帧上传过一次，之后每帧换顶点数/换位置画的全是第一帧的旧数据
+    （D3D12 里这句 `g_frameSerial++` 有，所以没这一条）。两处补上 `g_frameSerial++`。
+  - 验证：`--renderer vulkan|d3d11|d3d12|d3d9 --seed 12345 --pos -300,71,-700 --yaw 0
+    --pitch 10 --frames 250 --screenshot zoo_*.png --zoo --gpu-index 1`，四后端羊/鸡/骷髅
+    位置、大小、贴图一致；d3d11 vs d3d12 不同像素 4.9%（纯舍入），drive 模式 0.1%；
+    250→280 帧四后端都有相同的移动量（2.0% 像素变化），确认逐帧上传恢复。
+    已重编 `build-msvc` 并自动重打 `releases/Opencraft-Installer.exe`。
 
 - **2026-12-12 三项残差收口（本轮）**：
   - **水面跨后端色差的真因不是混合空间，是 D3D11 的图集 mip 被关掉了**：

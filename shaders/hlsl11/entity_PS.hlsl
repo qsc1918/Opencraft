@@ -15,12 +15,13 @@ struct PSIn {
 };
 float4 PSMain(PSIn v) : SV_Target {
     float2 tileUV = v.params.xy;
-    uint tex = (uint)v.params.z;
+    uint tex = (uint)(v.params.z + 0.5);
     float shade = pow(saturate(v.params.w / 255.0), 2.2);
     float dist = v.extra.x;
     float wrap = v.extra.y;
     float4 r = tileRect[tex];
-    float2 px = r.xy + tileUV * r.zw / 16.0;
+    // 实体的 u/v 是 0..255 的贴图比例，要除以 256；地形的 0..16 才除 16。
+    float2 px = r.xy + tileUV * r.zw / 256.0;
     float2 uv = px / float2(misc.y, misc.z);
     float4 c = atlas.Sample(atlasSamp, uv);
     if (c.a < 0.3) discard;

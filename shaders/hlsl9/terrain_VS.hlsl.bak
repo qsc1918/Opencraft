@@ -1,0 +1,25 @@
+// D3D9（SM3）专用变体。常量排布：c0-c3=viewProj、c4=camPos、c5=fogParams、
+// c6=misc、c7=day、c8=texSharp，b1 的区块原点放在 c9。
+// tileRect[128] 在 SM3 里塞不进 224 个常量寄存器，改用 128x1 浮点查找纹理 t2。
+float4x4 viewProj : register(c0);
+float4 camPos : register(c4);
+float4 pcOrigin : register(c9);
+
+struct VSIn { float4 inPos : POSITION; float4 inMeta : TEXCOORD0; };
+struct VSOut {
+    float4 params : TEXCOORD0;
+    float4 extra : TEXCOORD1;
+    float4 pos : POSITION;
+};
+
+VSOut VSMain(VSIn input) {
+    VSOut o;
+    float3 p = input.inPos.xyz / 16.0;
+    float3 wp = p + pcOrigin.xyz;
+    o.pos = mul(float4(wp, 1.0), viewProj);
+    // 和 hlsl11 一致：Mat4::perspective 的 y 补偿要在 D3D 的 NDC 上再翻一次。
+    o.pos.y = -o.pos.y;
+    o.params = float4(input.inMeta.x, input.inMeta.y, input.inMeta.z, input.inMeta.w);
+    o.extra = float4(length(wp - camPos.xyz), input.inPos.w, 0.0, 0.0);
+    return o;
+}

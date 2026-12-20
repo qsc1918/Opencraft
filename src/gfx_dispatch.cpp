@@ -441,6 +441,8 @@ void gfxShutdown(VkCtx& ctx) {
 void gfxOnResize(VkCtx& ctx, int w, int h) {
     (void)ctx;
     if (g_gfxBackend == GfxBackend::D3D11) gfxD3D11Resize(w, h);
+    if (g_gfxBackend == GfxBackend::D3D12) gfxD3D12Resize(w, h);
+    if (g_gfxBackend == GfxBackend::D3D9) gfxD3D9Resize(w, h);
 }
 // UI 的"显示空间"绘制段（见 vk.hpp）。UI 的半透明混合要按显示值算才和原版一致，
 // 而 sRGB 目标会在硬件里解到线性再混，所以这一段换个目标/关掉 sRGB 编码。
@@ -448,16 +450,22 @@ bool gfxUISpaceActive(VkCtx& ctx) {
     if (g_gfxBackend == GfxBackend::Vulkan) return !ctx.useGL && ctx.uiPass && !ctx.uiFramebuffers.empty();
     if (g_gfxBackend == GfxBackend::OpenGL || g_gfxBackend == GfxBackend::Angle) return gfxgl::gfxUISpaceActive();
     if (g_gfxBackend == GfxBackend::D3D11) return gfxD3D11UISpaceActive();
+    if (g_gfxBackend == GfxBackend::D3D12) return gfxD3D12UISpaceActive();
+    if (g_gfxBackend == GfxBackend::D3D9) return gfxD3D9UISpaceActive();
     return false;
 }
 bool gfxUISpaceBegin(VkCtx& ctx, VkCommandBuffer cb, uint32_t imageIndex) {
     if (g_gfxBackend == GfxBackend::Vulkan) return gfxVkUISpaceBegin(ctx, cb, imageIndex);
     if (g_gfxBackend == GfxBackend::OpenGL || g_gfxBackend == GfxBackend::Angle) return gfxgl::gfxUISpaceBegin(ctx);
     if (g_gfxBackend == GfxBackend::D3D11) return gfxD3D11UISpaceBegin();
+    if (g_gfxBackend == GfxBackend::D3D12) return gfxD3D12UISpaceBegin();
+    if (g_gfxBackend == GfxBackend::D3D9) return gfxD3D9UISpaceBegin();
     return false;
 }
 void gfxUISpaceEnd(VkCtx& ctx, VkCommandBuffer cb, uint32_t imageIndex) {
     if (g_gfxBackend == GfxBackend::Vulkan) { gfxVkUISpaceEnd(ctx, cb, imageIndex); return; }
     if (g_gfxBackend == GfxBackend::OpenGL || g_gfxBackend == GfxBackend::Angle) { gfxgl::gfxUISpaceEnd(ctx); return; }
     if (g_gfxBackend == GfxBackend::D3D11) { gfxD3D11UISpaceEnd(); return; }
+    if (g_gfxBackend == GfxBackend::D3D12) { gfxD3D12UISpaceEnd(); return; }
+    if (g_gfxBackend == GfxBackend::D3D9) { gfxD3D9UISpaceEnd(); return; }
 }

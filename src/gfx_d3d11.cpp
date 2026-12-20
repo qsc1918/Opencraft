@@ -658,6 +658,9 @@ void CmdBlitImage(VkCommandBuffer, VkImage src, VkImageLayout, VkImage dst, VkIm
 }
 void CmdBeginRenderPass(VkCommandBuffer, const VkRenderPassBeginInfo* rp, VkSubpassContents) {
     if (!g_renderRtv || !g_dsv) return;
+    // 每次 render pass 递增帧号：顶点/索引缓冲按帧号判断本帧是否已上传，
+    // 不递增的话逐帧改写的实体缓冲和 UI 缓冲永远停在第一帧的内容。
+    g_frameSerial++;
     const float* c = rp->clearValueCount > 0 ? rp->pClearValues[0].color.float32 : nullptr;
     float clear[4] = {0, 0, 0, 1};
     if (c) memcpy(clear, c, sizeof(clear));

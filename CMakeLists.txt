@@ -218,7 +218,8 @@ add_custom_target(gl_shaders ALL
   COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/shaders/gl120 ${SPV}/gl120
   COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/shaders/gles100 ${SPV}/gles100
   COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/shaders/hlsl11 ${SPV}/hlsl11
-  COMMENT "复制 OpenGL 回退与 D3D11 着色器"
+  COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/shaders/hlsl9 ${SPV}/hlsl9
+  COMMENT "复制 OpenGL 回退与 D3D11/D3D9 着色器"
 )
 add_dependencies(opencraft gl_shaders)
 
