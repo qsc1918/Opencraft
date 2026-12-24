@@ -24,8 +24,8 @@ cmake --build build
 复制到它旁边。
 
 > `assets/` 里的贴图从 Minecraft 官方 jar 提取，按 Mojang EULA 不随仓库分发。
-> Windows 用 `build/extract_assets.exe`（弹文件对话框选 jar），
-> 跨平台用 `python tools/extract_assets.py [jar路径]`（不给就自动找 `~/.minecraft`）。
+> 提取器已内置在主程序：首次启动缺资源时会弹出“缺少资源”提示；
+> 也可运行 `build/opencraft.exe --extract-assets [jar路径]`（不给 jar 就自动扫描 `.minecraft`）。
 
 ## Linux
 
@@ -34,17 +34,22 @@ Linux 版用 X11 + Vulkan（Xlib surface），Vulkan 不可用时可回退 OpenG
 
 ```sh
 sudo apt install cmake ninja-build libx11-dev libvulkan-dev libgl1-mesa-dev glslang-tools
-python tools/extract_assets.py            # 从 jar 提取贴图（C++ 那个提取器只在 Windows 上编）
 cmake -G Ninja -S . -B build-linux -DOPENCRAFT_AUTO_PACKAGE=OFF
 cmake --build build-linux
+./build-linux/opencraft --extract-assets   # 从 jar 提取贴图；也可首次启动时按提示提取
 ./build-linux/opencraft --seed 12345 --render-dist 8
 ```
 
 几点说明：
 
-* 菜单不再依赖 GDI：用自带的像素字体（缝合像素 12px，OFL-1.1）在 CPU 画布上绘制，
-  Windows/Linux 的菜单截图逐字节相同。字体资源在 `assets/font/`，重新烘焙见
-  `tools/bake_font.py`。`Esc` 在 Windows/Linux 都打开暂停菜单。
+* 菜单不再依赖 GDI：在 CPU 画布上绘制。提取过原版资源时优先使用原版位图字体
+  （`assets/font/vanilla/` 的 ascii/nonlatin/accented 贴图与 `default.json`）；
+  没提取或原版缺字（例如中文，现代原版 jar 已不带中文字形）时回退到随包的开源
+  像素字体（缝合像素 12px，OFL-1.1，`assets/font/`、`tools/bake_font.py`）。
+  Windows/Linux 的菜单截图逐字节相同。`Esc` 在 Windows/Linux 都打开暂停菜单。
+* 资源缺失兜底：主界面泥土背景或 GUI 贴图缺失时，首次启动会先弹提示让用户选择
+  Minecraft jar 提取原版资源；取消、跳过或没有 jar 时使用原版黑紫棋盘格缺失纹理
+  （missingno）继续运行，不会再因为缺 `gui/button.png` 直接退出。
 * 渲染后端默认 Vulkan 优先；Vulkan 初始化失败才回退 OpenGL，完整档是 3.3，
   老设备自动退到 2.1，最后才试 ANGLE / GLES2。可用 `--renderer vulkan|opengl|angle|auto`
   与 `--gl-legacy` 显式指定（诊断用）；`OPENCRAFT_ANGLE_SWIFTSHADER=1` 强制软件渲染。
@@ -95,8 +100,8 @@ git push origin ci0.4.0-snapshot-3
 
 workflow 在 `.github/workflows/release.yml`：在 `windows-latest` 上用 MSVC + Ninja +
 Vulkan SDK 构建，跑 `package_7z` 打包，然后把 `releases/Opencraft-Installer.exe`
-作为 Release 附件上传（安装包是自解压程序，里面已经含 exe、shaders、version.txt 和
-`extract_assets.exe`，所以发布只需要这一个文件）。也可以在 Actions 页面手动触发，
+作为 Release 附件上传（安装包是自解压程序，里面已经含 exe、shaders、version.txt，
+资源提取功能已内置在主程序里，所以发布只需要这一个文件）。也可以在 Actions 页面手动触发，
 手动触发只构建验证、不发布。
 
 Release 正文由 workflow 拼出来：第一行是固定的「此版本为CI自动发布」，接着写最近一次
@@ -105,10 +110,10 @@ Release 正文由 workflow 拼出来：第一行是固定的「此版本为CI自
 一次推送同时动 main 和 tag 时只会保留最新一个 run，不会两个 run 抢着发布。
 
 `assets/` 不入库，CI 上不存在，所以代码里避开它：CMakeLists 在 `assets/` 缺失时跳过
-复制，构建和打包都照常成功。安装包本来也不含贴图，因此**玩家拿到安装包后必须先运行
-包里的 `extract_assets.exe` 提取贴图，否则 `opencraft.exe` 会因为读不到
-`assets/gui/button.png` 而直接退出**（`menu.cpp` 加载失败即启动失败）。这是遵守
-Mojang EULA 的预期流程，不是 bug。
+复制，构建和打包都照常成功。安装包本来也不含贴图，因此**玩家拿到安装包后首次运行
+`opencraft.exe` 会看到“缺少资源”提示，按提示选择自己的 Minecraft jar 即可提取**；
+取消提取或没有原版 jar 时程序仍可运行，缺失贴图按原版规则显示为黑紫棋盘格缺失纹理，
+字体回退到随包的开源像素字体。这是遵守 Mojang EULA 的预期流程，不是 bug。
 
 ## 运行
 

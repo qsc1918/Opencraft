@@ -26,7 +26,7 @@ MC assets文件夹：C:\Users\abc\AppData\Roaming\.minecraft\assets
   在构建时自动追加，不要手写时间戳。
 - Git 提交要少而清晰：一个提交一件事，方便回退；提交信息用简短中文，别攒巨型提交。
 - 新增方块要同时改 `src/blocks.hpp` 的 `Block` 枚举、`BLOCK_DEFS`（顺序即 id），
-  `B_COUNT` 和文件末尾的 `static_assert`；贴图还要进 `tools/extract_assets.cpp`
+  `B_COUNT` 和文件末尾的 `static_assert`；贴图还要进 `src/assets.cpp` 的清单
   和 `src/atlas.cpp` 的 `kTileFiles`/`kTileTint`。
 - 生成代码必须"逐区块自足、与顺序无关"：只写本区块的方块，跨区块的结构要把邻域
   候选算一遍再裁剪（见 `src/endgen.cpp` 的外岛）。
@@ -151,8 +151,9 @@ build/portalflowtest.exe 12345  # 传送门流程自检：末地门插眼激活 
   与新增的 `summon`，主循环每帧取队列执行）。
 - `docs/standards.md` 世界规范；`docs/minecraft_1.0_reference.md` MC 对照资料；
   `docs/mob_models.md` **生物模型数据表**（part 层级/texOffs/UV 公式，改生物模型先看它）。
-- `tools/extract_assets.py` 跨平台贴图提取（Windows 的 `extract_assets.exe` 只在
-  Windows 上编）；`tools/imgdiff.py` 逐像素比对两张截图。
+- 资源提取已内置在主程序 `src/assets.cpp`（`opencraft --extract-assets [jar]`，
+  首次启动缺关键资源时也会弹出提取提示），不再有单独的 extract_assets 可执行文件；
+  `tools/imgdiff.py` 逐像素比对两张截图。
 - 反编译源码在 `D:\i\decompiled\26.2`（首选）与 `D:\i\decompiled\1.21.4`。
 
 ### 提交格式（重要）

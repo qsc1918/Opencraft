@@ -1,4 +1,5 @@
 #include "camera.hpp"
+#include "assets.hpp"
 #include "endgen.hpp"
 #include "entities.hpp"
 #include "mctick.hpp"
@@ -61,6 +62,8 @@ struct Args {
     bool thirdPersonArg = false;  // 调试：--third-person 启动即第三人称背视
     bool frontViewArg = false;    // 调试：--front-view 启动即第三人称前视
     bool showVersion = false; // --version：打印版本号后退出
+    bool extractAssets = false;   // --extract-assets [jar]：只执行资源提取后退出
+    std::string extractAssetsJar;
 };
 
 // 调试参数的 "x,y,z[,id]" 解析：凑不齐字段返回 false，调用方跳过该条。
@@ -121,6 +124,10 @@ static Args parseArgs(int argc, char** argv) {
         else if (arg == "--third-person") a.thirdPersonArg = true;
         else if (arg == "--front-view") a.frontViewArg = true;
         else if (arg == "--version") a.showVersion = true;
+        else if (arg == "--extract-assets") {
+            a.extractAssets = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') a.extractAssetsJar = argv[++i];
+        }
         else if (arg == "--help") {
             printf("Usage: opencraft [--seed N] [--render-dist N] [--threads N] [--pos x,y,z]\n"
                    "  [--screenshot out.png] [--frames N] [--no-vsync] [--no-ui]\n"
@@ -129,6 +136,7 @@ static Args parseArgs(int argc, char** argv) {
                    "  [--gl-legacy] 诊断用：强制走 OpenGL 2.1 老设备档\n"
                    "  [--place x,y,z,id] [--use-eye x,y,z] [--spawn-portal]\n"
                    "  [--tp-dim overworld|nether|end] 进入世界后立刻切维度（调试）\n"
+                   "  [--extract-assets [jar]] 从 Minecraft 客户端 jar 提取原版资源后退出\n"
                    "  [--version] 打印版本号后退出\n");
         }
     }
@@ -136,6 +144,17 @@ static Args parseArgs(int argc, char** argv) {
 }
 
 static std::string exeDir() { return platform::exeDir(); }
+
+// 缺失资源摘要：最多列 4 项，其余用"等 N 项"概括，避免提示页一行放不下。
+static std::string FormatMissingList(const std::vector<std::string>& missing) {
+    std::string out;
+    for (size_t i = 0; i < missing.size() && i < 4; i++) {
+        if (i) out += "、";
+        out += missing[i];
+    }
+    if (missing.size() > 4) out += " 等 " + std::to_string(missing.size()) + " 项";
+    return out;
+}
 
 // 持久化设置：保存到 exe 同目录的 options.txt。
 struct Options {
@@ -178,6 +197,9 @@ static void saveOptions(const Options& o) {
 }
 
 int main(int argc, char** argv) {
+    // MinGW 的 stderr 默认无缓冲且逐字节 WriteFile，重定向到文件时一条着色器警告
+    // 能写十几秒，窗口看起来像卡死；改为整块缓冲并在主循环按帧刷新，避免启动被拖慢。
+    setvbuf(stderr, nullptr, _IOFBF, 4096);
     Args a = parseArgs(argc, argv);
 #ifdef _WIN32
     SetProcessDPIAware();   // Windows 上别让系统缩放弄糊界面
@@ -189,6 +211,25 @@ int main(int argc, char** argv) {
     if (a.showVersion) {
         printf("Opencraft %s\n", version::full().c_str());
         return 0;
+    }
+
+    const std::string assetDir = platform::join(exeDir(), "assets");
+    if (a.extractAssets) {
+        // 命令行直接提取（CI/脚本/无界面环境）：opencraft --extract-assets [jar]
+        std::string jar = a.extractAssetsJar;
+        if (jar.empty()) jar = assets::FindMinecraftJar();
+        if (jar.empty()) {
+            printf("[extract] 未自动找到 Minecraft 客户端 jar，请用 --extract-assets <jar 路径> 指定\n");
+            return 1;
+        }
+        assets::ExtractResult res = assets::ExtractFromJar(jar, assetDir);
+        return res.ok ? 0 : 1;
+    }
+
+    std::vector<std::string> missing_assets = assets::FindMissingCritical(assetDir);
+    if (!missing_assets.empty()) {
+        fprintf(stderr, "[assets] 缺少 %zu 项基础资源（%s）\n",
+                missing_assets.size(), FormatMissingList(missing_assets).c_str());
     }
 
     // 先读设置再建 Vulkan 上下文：vsync 会影响交换链。
@@ -234,18 +275,98 @@ int main(int argc, char** argv) {
         if (!gfxOk) return 1;
     }
 
-    Renderer renderer;
     Menu menu;
-    if (!renderer.init(ctx, win, platform::join(exeDir(), "assets"), platform::join(exeDir(), "shaders"))) { printf("Renderer init failed\n"); return 1; }
-    
-    if (!menu.init(ctx, win, platform::join(exeDir(), "assets"))) { printf("Menu init failed\n"); return 1; }
-    
+    if (!menu.init(ctx, win, assetDir)) { printf("Menu init failed\n"); ctx.shutdown(); win.shutdown(); return 1; }
 
-    // 游戏状态
+    // 游戏状态枚举提前：首次启动缺资源时要在建渲染器之前插入提取提示流程。
     enum class GS { MainMenu, SaveSelect, NewWorld, Options, Video, Pause, Play };
     // 像素字体菜单在所有平台可用；只有调试参数才跳过菜单直接进世界。
     const bool startDirect = !a.screenshot.empty() || a.drive || !a.breakBlock.empty()
                              || a.frames > 0 || !a.posStr.empty() || a.invStart;
+
+    // 首次启动检测到关键资源缺失：先弹提示，用户可选提取原版资源或跳过。
+    // 跳过/取消/提取失败时界面上已经是缺失纹理兜底，渲染器随后按兜底资源初始化。
+    bool prompt_aborted = false;
+    if (!missing_assets.empty() && !startDirect && a.menuShot.empty()) {
+        printf("[assets] 缺少 %zu 项基础资源，等待选择是否提取原版资源\n", missing_assets.size());
+        fflush(stdout);
+        std::string status;
+        int prompt_w = 0, prompt_h = 0;
+        bool done = false;
+        while (!done && !prompt_aborted) {
+            if (!win.pump()) { prompt_aborted = true; break; }
+            int cw = win.width(), ch = win.height();
+            if (cw <= 0 || ch <= 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                continue;
+            }
+            if (cw != prompt_w || ch != prompt_h) {
+                if (ctx.recreateSwapchain(cw, ch)) menu.onResize(ctx, cw, ch);
+                prompt_w = cw; prompt_h = ch;
+            }
+            Input& in = win.input();
+            float cx, cy;
+            win.cursorPos(cx, cy);
+            MenuData md;
+            md.missingAssetCount = (int)missing_assets.size();
+            md.missingAssets = FormatMissingList(missing_assets);
+            md.assetStatus = status;
+            int clicked = menu.renderMenu(ctx, Menuscreen::AssetMissing, md, cx, cy, in.mouse[0]);
+            win.endFrame();
+            if (clicked == MENU_SKIP_ASSETS) {
+                printf("[assets] 已跳过提取，使用原版缺失纹理兜底\n");
+                fflush(stdout);
+                done = true;
+            } else if (clicked == MENU_EXTRACT_ASSETS) {
+                std::string auto_jar = assets::FindMinecraftJar();
+                std::string jar = assets::PickJarDialog(auto_jar);
+#ifndef _WIN32
+                if (jar.empty()) jar = auto_jar;
+#endif
+                if (jar.empty()) {
+                    printf("[assets] 已取消提取，使用原版缺失纹理兜底\n");
+                    fflush(stdout);
+                    status = "已取消，使用缺失贴图。";
+                    done = true;
+                    continue;
+                }
+                printf("[assets] 开始提取: %s\n", jar.c_str());
+                fflush(stdout);
+                assets::ExtractResult res = assets::ExtractFromJar(jar, assetDir);
+                missing_assets = assets::FindMissingCritical(assetDir);
+                if (res.ok && missing_assets.empty()) {
+                    menu.ReloadAssets(assetDir);
+                    printf("[assets] 原版资源提取完成，已重新加载界面贴图与字体\n");
+                    fflush(stdout);
+                    done = true;
+                } else {
+                    // 留在提示页，允许换一个 jar 重试或直接跳过。
+                    // 界面文案只能用像素字体里收录的字，详细原因打印在控制台。
+                    if (!missing_assets.empty()) {
+                        status = "读取完成，还缺少 " + std::to_string(missing_assets.size()) + " 项资源。";
+                    } else {
+                        status = "读取失败，可再试或取消。";
+                    }
+                }
+            }
+        }
+    }
+    if (prompt_aborted) {
+        menu.shutdown(ctx);
+        ctx.shutdown();
+        win.shutdown();
+        return 0;
+    }
+
+    Renderer renderer;
+    if (!renderer.init(ctx, win, assetDir, platform::join(exeDir(), "shaders"))) {
+        printf("Renderer init failed\n");
+        menu.shutdown(ctx);
+        ctx.shutdown();
+        win.shutdown();
+        return 1;
+    }
+
     GS gs = startDirect ? GS::Play : GS::MainMenu;
 
     std::unique_ptr<World> world;
@@ -910,6 +1031,7 @@ int main(int argc, char** argv) {
                 checkTeleport();
                 renderer.render(ctx, makeViewCam(), player, in, 1.0f / 60.0f, (float)renderDist, !a.noUI);
                 win.endFrame();
+                fflush(stderr);
             }
             {
                 int ready = 0;
@@ -986,6 +1108,8 @@ int main(int argc, char** argv) {
         for (const GpuInfo& g : ctx.gpus) md.gpuNames.push_back(g.name);
         md.gpuIndex = gpuSel;
         md.gpuActive = ctx.activeGpuIndex;
+        md.missingAssetCount = (int)missing_assets.size();
+        md.missingAssets = FormatMissingList(missing_assets);
         menu.renderMenu(ctx, ms, md, 640.0f, 300.0f, false);
         menu.debugSaveMenu(a.menuShot);
         menu.shutdown(ctx);
@@ -1257,6 +1381,7 @@ int main(int argc, char** argv) {
             win.setTitle(buf);
         }
         win.endFrame();
+        fflush(stderr);
         if (a.frames > 0 && ++frame >= a.frames) break;
     }
 

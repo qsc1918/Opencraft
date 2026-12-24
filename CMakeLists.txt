@@ -86,6 +86,8 @@ endif()
 add_executable(opencraft
   src/main.cpp
   ${PLATFORM_SOURCES}
+  src/assets.cpp
+  src/missing_tex.cpp
   src/vk.cpp
   src/png.cpp
   src/png_decode.cpp
@@ -134,10 +136,10 @@ target_compile_definitions(opencraft PRIVATE VK_NO_PROTOTYPES)
 # 原来写死的 -O3 和 -march=native 在 MSVC 下是错误参数，-march=native 还会让
 # CI 编出的二进制依赖 runner 的指令集、在玩家机器上非法指令崩溃。
 if(WIN32)
-  # user32/gdi32：窗口与菜单。ole32/oleaut32 原来给 WIC 读 PNG 用，
-  # 现在 PNG 读写都是自带的（png_decode.cpp / png.cpp），已不再需要。
+  # user32/gdi32：窗口与菜单；comdlg32：内置资源提取器的选择 jar 对话框。
+  # ole32/oleaut32 原来给 WIC 读 PNG 用，现在 PNG 读写都是自带的，已不再需要。
   # opengl32 只提供 GL 1.1 入口与 wgl 上下文函数，3.3 函数由 gfx_gl.cpp 动态加载
-  target_link_libraries(opencraft PRIVATE user32 gdi32 opengl32)
+  target_link_libraries(opencraft PRIVATE user32 gdi32 comdlg32 opengl32)
 else()
   # X11 窗口 + Vulkan Xlib surface；dl/pthread 是动态加载器与线程要的
   find_package(X11 REQUIRED)
@@ -281,14 +283,23 @@ add_custom_command(TARGET opencraft POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E touch ${VERSION_STAMP}
 )
 
-# ---- 附带的小工具（打包安装包要用）----
-# 资源提取工具：从玩家的 minecraft.jar 提取贴图。
-# 它用 Windows 文件对话框选 jar、并调 tar.exe，所以只在 Windows 上构建；
-# Linux 用 tools/extract_assets.py（纯标准库，跨平台）。
-if(WIN32)
-  add_executable(extract_assets tools/extract_assets.cpp)
-  target_link_libraries(extract_assets PRIVATE comdlg32)
+# MinGW 运行库：每次构建自动把 opencraft.exe 直接/间接依赖的非系统 DLL 拷到 exe 旁边。
+# 用解析 PE 导入表的脚本而不是写死三个文件名，以后新增运行库依赖也能自动带上。
+if(WIN32 AND MINGW)
+  get_filename_component(MINGW_BIN_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
+  add_custom_target(mingw_runtime ALL
+    COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+            -File ${CMAKE_CURRENT_SOURCE_DIR}/tools/copy_mingw_runtime.ps1
+            -ExePath $<TARGET_FILE:opencraft>
+            -CompilerDir "${MINGW_BIN_DIR}"
+    COMMENT "复制 MinGW 运行库依赖"
+    VERBATIM
+  )
+  add_dependencies(mingw_runtime opencraft)
 endif()
+
+# 资源提取已并入 opencraft 主程序（`opencraft --extract-assets [jar]`，首次启动缺资源时
+# 也会弹出提取提示），不再单独构建 extract_assets.exe；打包只需主程序。
 
 # 末地生成调试工具：打印高度剖面与方块统计（开发用，不入包）
 add_executable(endprobe tools/endprobe.cpp src/endgen.cpp src/mcnoise.cpp)
@@ -350,7 +361,7 @@ add_custom_target(package_7z
   COMMENT "打包自解压安装包（releases/Opencraft-Installer.exe）"
   VERBATIM
 )
-add_dependencies(package_7z opencraft extract_assets)
+add_dependencies(package_7z opencraft)
 
 # 自动打包：没有 7-Zip 时只警告不报错（-Optional），不打断正常构建
 add_custom_target(package_7z_auto
@@ -362,7 +373,11 @@ add_custom_target(package_7z_auto
   COMMENT "自动打包安装包（没有 7-Zip 就跳过）"
   VERBATIM
 )
-add_dependencies(package_7z_auto opencraft extract_assets)
+add_dependencies(package_7z_auto opencraft)
+if(TARGET mingw_runtime)
+  add_dependencies(package_7z mingw_runtime)
+  add_dependencies(package_7z_auto mingw_runtime)
+endif()
 
 if(OPENCRAFT_AUTO_PACKAGE)
   add_custom_target(package_auto ALL)

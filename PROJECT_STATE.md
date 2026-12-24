@@ -3,7 +3,13 @@
 > 本文件是"压缩上下文"式的项目现状说明：换一个 AI/会话接手时，读这一份 + `AGENTS.md`
 > 就能继续干活。**改动项目后请同步更新下面的「当前状态」一节。**
 >
-> 最后更新：**2026-11-17 跨平台像素字体与菜单**（菜单去 GDI，字体随资源烘焙，
+> 最后更新：**2026-12-24 MinGW 运行库自动随包**（构建时解析 PE 导入表把非系统运行库拷到
+> exe 旁，安装包自动带上 `libstdc++-6.dll` / `libgcc_s_seh-1.dll` / `libwinpthread-1.dll`，
+> 以后新增依赖同样自动收集）；前一次是 **2026-12-20 内置资源提取、缺失纹理兜底与原版字体**
+> （提取器并入主程序，首次启动缺关键资源时提示提取；取消时用原版黑紫 missingno 缺失纹理；
+> 优先加载原版位图字体，缺字/未提取时回退开源像素字体；修复 Win7 无 tar 与 26.2 贴图改名
+> 导致的遗漏）；
+> 前一次是 **2026-11-17 跨平台像素字体与菜单**（菜单去 GDI，字体随资源烘焙，
 > Windows/Linux 逐字节一致，详见「已完成」表格与 `docs/renderer_backend_and_font_research.md`）；
 > 前一次是 **2026-11-16 OpenGL 回退后端**（新增独立 GL 3.3 后端，Vulkan 主路径保持逐字节不变）；
 > 前一次是 **2026-10-17 代码质量清理**（结构性冗余 + 注释统一，功能未改，
@@ -37,6 +43,8 @@ Opencraft 是一个 C++20 写的单进程体素沙盒游戏，自带手写 Vulka
 | 渲染（Vulkan + 手写管线） | 可用；地形/水/天空/UI/菜单管线，图集 + mipmap；**标准 sRGB 工作流**（sRGB 贴图视图 + 线性着色 + sRGB 交换链，见 §4.11）。Vulkan 是唯一主后端与默认选择 |
 | **OpenGL 回退（2026-11-16/18）** | 独立回退后端，仅在 Vulkan 不可用时启用；`--renderer vulkan|opengl|auto`（默认 auto）。薄派发层 `src/gfx_shim.hpp` + `src/gfx_gl.cpp`，不引入 GLEW/GLAD。完整档 GL 3.3（`shaders/gl330/`）+ 老设备档 GL 2.1（`shaders/gl120/`，`--gl-legacy` 可强制）：整数顶点转 float、sRGB 手写、天空改 CPU 三角形。GL 2.1 与 3.3 的场景/菜单截图逐字节相同；与 Vulkan 场景平均 RGB 210.23 vs 209.25（81 像素色差>8）；Vulkan 截图与改动前逐字节相同。ANGLE 兜底档已实施（`src/gfx_angle.cpp` + `shaders/gles100/`，运行库在 `third_party/angle/`，`--renderer angle` / `OPENCRAFT_ANGLE_SWIFTSHADER=1`），菜单与 GL 2.1 逐字节相同、场景仅 8 像素色差>8。Win7/8/8.1 自动改用 `angle-win7/` 里的 2023-02-12 旧版 ANGLE（新版静态依赖 Win8 API set），两版 ANGLE 截图逐字节相同。`.gitignore` 已放行 `assets/font/` 与 ANGLE DLL，否则 CI 出的包没有字体 |
 | **跨平台像素字体与菜单（2026-11-17/18）** | 菜单去掉 Windows GDI，改用 CPU RGBA 画布 + 自带的 12px 像素字（`src/font.*`、`assets/font/`、`tools/bake_font.py`），屏幕字高 24px、1px 淡阴影；Windows/Linux 菜单截图逐字节相同；Linux 不再直接进世界，`Esc` 也打开暂停菜单。字体为缝合像素字体（SIL OFL-1.1，许可证随资源分发） |
+| **内置资源提取/缺失兜底/原版字体（2026-12-20）** | `src/assets.cpp` 直接解析 jar 中央目录，只解压清单文件（104 项，含原版字体），全程内存+逐条进度，不依赖 Win7 没有的 tar.exe，兼容 1.21.4/1.21.11/26.2 改名路径（`entity/end_portal/end_portal.png` 等）；`opencraft --extract-assets [jar]` 或首次启动 `Menuscreen::AssetMissing` 提示页选择提取；取消/跳过/无 jar 时菜单与图集读取失败处统一用 16×16 黑紫 missingno 缺失纹理（不着色，`src/missing_tex.*`）；`Font::LoadVanilla` 解析 `assets/font/vanilla/default.json` + ascii/nonlatin/accented 贴图优先渲染，中文等缺字回退开源像素字体 |
+| **MinGW 运行库自动随包（2026-12-24）** | `tools/copy_mingw_runtime.ps1` 解析 PE 导入表并递归收集 `build\opencraft.exe` 的非系统 DLL（`libstdc++-6.dll`、`libgcc_s_seh-1.dll`、`libwinpthread-1.dll` 等）到 exe 旁，由 CMake 的 `mingw_runtime` 目标每次构建自动执行；`tools/pack_7z.ps1` 复制构建目录根部全部 DLL 进 SFX 安装包，后续新增运行库依赖无需改脚本 |
 | 区块系统 | 16×128×16 区块列，多线程生成 + 网格化，按维度分开存储 |
 | 主世界生成 | 简易噪声（高度图 + 洞穴 + 矿石 + 树 + 水），非原版，待翻新 |
 | **下界生成** | **已按 26.2 原版机制重写**：`nether/base_3d_noise` + slide 密度、基岩地板/天花板渐变、y=32 岩浆海、下界荒地群系表面规则 |
@@ -90,8 +98,12 @@ Opencraft 是一个 C++20 写的单进程体素沙盒游戏，自带手写 Vulka
      D3D 的 NDC y 朝上，于是整层 UI 垂直镜像：菜单文字倒置、按钮次序颠倒、快捷栏跑到
      屏幕顶部。修法只加 `o.pos.y = -o.pos.y`，**不要顺手翻 uv**：y 翻过来后顶点仍落在
      同一屏幕像素，uv 跟着顶点走，纹理不会跟着倒。3D 管线不受影响（那边已按第 5 条翻过）。
-  **注意 MinGW 的 `d3d11.h` 与官方 ABI 不一致**（`DrawIndexed` 声明就少两个参数），
-  原生 D3D 后端必须用 MSVC 构建验证，MinGW 版结果不可信。
+  **MinGW 与 MSVC 两套构建都可用（2026-12-23 复核）**：MinGW 的 `d3d11.h` 与 SDK
+  的 COM vtable 顺序实际一致，`DrawIndexedInstanced` 的写法保持不变即可；`build`
+  与 `build-msvc` 的 d3d11/d3d12/d3d9 均能正常出图。之前 MinGW 看起来"卡死白屏"，
+  真因是 MinGW CRT 的 stderr 默认无缓冲且逐字节 `WriteFile`，被脚本重定向到文件时
+  一条着色器警告要写十几秒；已在 `main.cpp` 顶部用 `setvbuf(stderr, _IOFBF, 4096)`
+  并在主循环每帧 `fflush(stderr)` 修复。
 - **UI 颜色按显示值解释（2026-12-11 修）**：UI 的顶点色与图集字节本来是「显示空间」的
   数值（`sel?0.45:0.15`、`alpha 0.95` 这类都是照着屏幕上看到的灰写的），但 sRGB 后端
   （Vulkan/D3D11/GL3.3，交换链与离屏 RT 都是 `_SRGB`）里片元输出被当作**线性**值，硬件
@@ -176,6 +188,24 @@ Opencraft 是一个 C++20 写的单进程体素沙盒游戏，自带手写 Vulka
 
 ### 最近一次验证
 
+- **2026-12-24 MinGW 运行库自动打包（本轮）**：
+  - `cmake --build build` 自动执行 `mingw_runtime` 目标，删除构建目录里三个运行库后再
+    构建能自动从 `C:\msys64\mingw64\bin` 复制回来。
+  - `releases\Opencraft-Installer.exe`（约 8 MB）用 7-Zip 列表确认已包含 `libstdc++-6.dll`、
+    `libwinpthread-1.dll`、`libgcc_s_seh-1.dll`；解包到空目录后把 `PATH` 限制为
+    `C:\Windows\System32`，`opencraft.exe --version` 正常输出并退出码 0。
+- **2026-12-23 排查 MinGW D3D 后端"只有 MSVC 正常"（本轮）**：
+  - 结论：不是 D3D 后端 bug，MinGW 与 MSVC 的 d3d11/d3d12/d3d9 都能正常启动、
+    渲染真窗口和主菜单。此前 MinGW 抓图白屏/标题不更新，是 PowerShell
+    `Start-Process -RedirectStandardError` 把 stderr 重定向到慢文件句柄，叠加
+    MinGW CRT 对无缓冲 stderr 逐字节 `WriteFile`，一条 `ui_PS.hlsl` 警告要写约 8 秒，
+    5 秒抓图时正好还卡在初始化输出里。
+  - 修复：`src/main.cpp` 入口对 stderr 设 4 KB 缓冲并在两个主循环每帧 `fflush`；
+    `shaders/hlsl11/ui_PS.hlsl` 的 `pow(c, ...)` 改 `pow(max(c, 0.0), ...)` 消除
+    X3571 警告。`build` 与 `build-msvc` 都已重编并重打安装包。
+  - 验证：三个后端在两套编译器下真窗口均为正常画面与 FPS 标题（d3d11 约 630-760
+    FPS、d3d9 约 680-695、d3d12 约 100）；主菜单六个组合均正常；MinGW 在
+    PowerShell 重定向 stderr 下 3 秒内进入游戏循环。
 - **2026-12-17 D3D 三后端实体错乱 / 闪烁修复（本轮）**：
   - 实体放大 16 倍：`shaders/hlsl11/entity_VS.hlsl` 写成 `/ 1.0`，`shaders/hlsl9/entity_VS.hlsl`
     干脆没除；实体顶点是 1/16 格整数（Vulkan `entity.vert` 是 `/ 16.0`），改为 `/ 16.0`，
@@ -388,13 +418,14 @@ Opencraft 是一个 C++20 写的单进程体素沙盒游戏，自带手写 Vulka
 
 | 路径 | 作用 |
 |------|------|
-| `CMakeLists.txt` | 主程序 + `extract_assets` / `endprobe` / `portalselftest` / `portalflowtest` 四个小工具 + 打包目标 |
+| `CMakeLists.txt` | 主程序 + `endprobe` / `portalselftest` / `portalflowtest` / `meshtest` / `blockupdatetest` 小工具 + 打包目标（资源提取已并入主程序） |
 | `cmake/gen_version.cmake` | 构建时拼版本号（`version.txt` 的 `[current]` + 时间戳） |
 | `version.txt` | 版本名唯一来源；只改 `[current]` 行，别写时间戳 |
 | `shaders/*.vert/.frag` | GLSL，构建时 `glslc` 编译成 `build/shaders/*.spv` |
-| `assets/block`、`assets/item`、`assets/gui` | 官方贴图（**不入库**，由 `extract_assets` 从玩家 jar 提取） |
-| `tools/extract_assets.cpp` | 从 `minecraft.jar` 提取所需贴图到 `assets/`；新增方块贴图要加在这里 |
-| `tools/pack_7z.ps1`、`7-Zip/` | 7-Zip SFX 自解压安装包（`releases/Opencraft-Installer.exe`） |
+| `assets/block`、`assets/item`、`assets/gui`、`assets/entity`、`assets/font/vanilla` | 官方贴图与字体（**不入库**，由 `opencraft --extract-assets` / 首次启动提示从玩家 jar 提取） |
+| `src/assets.cpp` / `src/assets.hpp` | 内置资源提取器与关键资源缺失检测；新增方块/实体/物品贴图要加在这里的清单（多版本候选路径按新到旧写） |
+| `src/missing_tex.cpp` / `src/missing_tex.hpp` | 原版 16×16 黑紫棋盘格缺失纹理（missingno）生成 |
+| `tools/pack_7z.ps1`、`tools/copy_mingw_runtime.ps1`、`7-Zip/` | 7-Zip SFX 自解压安装包（`releases/Opencraft-Installer.exe`）；构建脚本在 exe 旁补全 MinGW 运行库，打包脚本把它一并收进安装包 |
 | `.github/workflows/release.yml` | CI：推 `ci*` tag 时在 windows-latest 用 MSVC 构建并发布安装包 |
 | `third_party/volk/volk.h`、`volk.c` | 自带的 volk（MIT，v1.4.357.0 随 SDK 版本）。**不用 SDK 里那份**：SDK 装的是 `Include/Volk`（大写），且不同装法/精简过的 SDK 可能没有它，CI 上会 `fatal error C1083: 无法打开包括文件 volk.h`。自带一份让本地和 CI 行为一致 |
 | `docs/standards.md` | 世界结构规范（常量来源、命名空间、存档格式） |
@@ -695,7 +726,8 @@ travel：applyInput(zza*=0.98) → moveRelative → move(碰撞/摔落) → 重�
   （r = 实体 yaw；模型 y 轴朝下，y=24 是脚底）。
 - 图集里实体贴图**必须保留原始宽高**（64×64 / 64×32），一旦被裁成正方形，
   所有 `texOffs` 都会错位。
-- 生物贴图要一起进 `tools/extract_assets.*` 的清单（`assets/entity/*.png`）。
+- 生物贴图要一起进 `src/assets.cpp` 的清单（`assets/entity/*.png`，候选路径包含
+  1.21.11 的 `temperate_pig.png` 与 26.2 的 `pig_temperate.png` 两种命名）。
 - **羊分两层**（与原版 `SheepModel` + `SheepFurModel` 一致）：基础层用
   `sheep.png`；羊毛覆盖层用 `sheep_wool.png`，靠 `MobCube.tile` 逐 cube 覆盖
   模型贴图：头 6×6×6 def0.6（z0=-4，比基础头短 2 格，脸才露得出来）、
@@ -804,5 +836,5 @@ cmake --build build --target package_7z
   `Include/Volk`（大写 V），而 Windows 文件系统大小写不敏感，写 `Include/volk` 本地能过、
   CI 上找不到；精简过或不同装法的 SDK 甚至没有该目录。
 - 提交要少而清晰，一个提交一件事（方便回退），别攒成一个巨型提交。
-- 新增方块贴图：加到 `tools/extract_assets.cpp` 的清单、`assets/block/`（本地）、
+- 新增方块贴图：加到 `src/assets.cpp` 的清单、`assets/block/`（本地）、
   `atlas.cpp` 的 `kTileFiles` + `kTileTint`。

@@ -1,7 +1,7 @@
 ;!@Install@!UTF-8!
 Title="Opencraft Installer"
 BeginPrompt="Opencraft 将解压到本文件旁边的 Opencraft 文件夹。"
-RunProgram="Opencraft\extract_assets.exe"
+RunProgram="Opencraft\opencraft.exe"
 GUIMode="2"
 InstallPath=""
 ExtractDialogText="Extracting Opencraft..."

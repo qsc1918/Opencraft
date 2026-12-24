@@ -7,7 +7,7 @@ struct PSIn { float2 uv : TEXCOORD0; float4 tint : TEXCOORD1; };
 // 所以要用同一条曲线编回显示值，否则图标会发暗。
 float3 LinearToSrgb(float3 c) {
     float3 lo = c * 12.92;
-    float3 hi = 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+    float3 hi = 1.055 * pow(max(c, 0.0), 1.0 / 2.4) - 0.055;
     return lerp(lo, hi, step(0.0031308, c));
 }
 

@@ -86,8 +86,9 @@ jobs:
           }
           Write-Host "third_party 二进制校验通过。"
 
-      # 仓库里没有 assets/（贴图按 Mojang EULA 不入库，由玩家用 extract_assets.exe
-      # 从自己的 Minecraft 提取）。CMakeLists 已经能在 assets 缺失时正常构建，
+      # 仓库里没有 assets/（贴图按 Mojang EULA 不入库，由玩家用 opencraft.exe
+      # 首次启动时的内置提取流程或 --extract-assets 从自己的 Minecraft 提取）。
+      # CMakeLists 已经能在 assets 缺失时正常构建，
       # 这里建个空目录只是为了保持目录结构一致。
       - name: Create empty assets dir
         shell: pwsh
@@ -101,8 +102,8 @@ jobs:
       - name: Build
         run: cmake --build build
 
-      # 安装包是 7-Zip SFX 自解压程序，exe + shaders + version.txt + extract_assets
-      # 都已经打进去了，所以发布只需要这一个文件。
+      # 安装包是 7-Zip SFX 自解压程序，exe + shaders + version.txt 都已经打进去，
+      # 资源提取也内置在主程序里，所以发布只需要这一个文件。
       - name: Verify installer
         shell: pwsh
         run: |

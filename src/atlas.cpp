@@ -1,6 +1,7 @@
 #include "atlas.hpp"
 #include "items.hpp"
 #include "png.hpp"
+#include "missing_tex.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -475,6 +476,7 @@ struct TileSrc {
     int sw = 0, sh = 0;   // 源图尺寸
     int w = 0, h = 0;     // 目标 tile 尺寸
     bool procedural = false;
+    bool missing = false; // 贴图文件缺失 → 用原版黑紫缺失纹理，不着色
 };
 
 Atlas buildAtlas(const std::string& dir) {
@@ -491,7 +493,16 @@ Atlas buildAtlas(const std::string& dir) {
     auto loadInto = [](TileSrc& s, const std::string& path) {
         std::vector<uint8_t> img;
         int w = 0, h = 0;
-        if (!loadPNG(path.c_str(), img, w, h) || img.empty()) return;
+        if (!loadPNG(path.c_str(), img, w, h) || img.empty()) {
+            // 文件缺失（例如用户跳过提取）时用原版黑紫缺失纹理顶替，
+            // 而不是留白或走程序化贴图——表现与原版资源缺失一致。
+            FillMissingTexture(img, w, h);
+            s.px = std::move(img);
+            s.sw = s.sh = s.w = s.h = 16;
+            s.missing = true;
+            fprintf(stderr, "[atlas] 缺失贴图 %s，使用黑紫缺失纹理\n", path.c_str());
+            return;
+        }
         // 动画条（如 fire_0 16x512）：高是宽的整倍数 → 取首帧
         // 其他非正方形：整图缩放进该尺寸的矩形（不裁剪）
         int size = w;
@@ -517,7 +528,17 @@ Atlas buildAtlas(const std::string& dir) {
         int t = T_ENTITY_PIG + n;
         std::vector<uint8_t> img;
         int w = 0, h = 0;
-        if (!loadPNG((assetRoot + "/entity/" + kEntityFiles[n]).c_str(), img, w, h) || img.empty()) continue;
+        std::string path = assetRoot + "/entity/" + kEntityFiles[n];
+        if (!loadPNG(path.c_str(), img, w, h) || img.empty()) {
+            FillMissingTexture(img, w, h);
+            src[t].px = std::move(img);
+            src[t].sw = src[t].w = 16;
+            src[t].sh = src[t].h = 16;
+            src[t].procedural = false;
+            src[t].missing = true;
+            fprintf(stderr, "[atlas] 缺失贴图 %s，使用黑紫缺失纹理\n", path.c_str());
+            continue;
+        }
         src[t].px = std::move(img);
         src[t].sw = src[t].w = w;
         src[t].sh = src[t].h = h;
@@ -527,7 +548,7 @@ Atlas buildAtlas(const std::string& dir) {
         loadInto(src[T_ITEM_BASE + n], assetRoot + "/item/" + kItemFiles[n]);
 
     // 末地门：星空 + end_sky 预合成（原版 17 层叠加的静态等价物）
-    if (!src[T_END_PORTAL].px.empty()) {
+    if (!src[T_END_PORTAL].px.empty() && !src[T_END_PORTAL].missing) {
         std::vector<uint8_t> sky;
         int kw = 0, kh = 0;
         loadPNG((dir + "/end_sky.png").c_str(), sky, kw, kh);
@@ -594,7 +615,7 @@ Atlas buildAtlas(const std::string& dir) {
     // 3. 写入像素：按目标尺寸缩放 + 四周边缘扩展（clamp 采样）
     // 边缘扩展让 mipmap 每一级都不会把隔壁 tile 的颜色混进来。
     auto blitTile = [&](int tile, const std::vector<uint8_t>& img, int sw, int sh) {
-        if (img.empty()) return;                 // 缺失贴图保持白
+        if (img.empty()) return;
         const Atlas::Rect& r = a.rect[tile];
         if (r.w <= 0 || r.h <= 0) return;
         for (int dy = -r.pad; dy < r.h + r.pad; dy++) {
@@ -622,6 +643,12 @@ Atlas buildAtlas(const std::string& dir) {
         }
         std::vector<uint8_t>& img = src[t].px;
         if (img.empty()) continue;
+        int sw = src[t].sw, sh = src[t].sh;
+        if (src[t].missing) {
+            // 缺失纹理必须保持黑紫原色，不能被草/树叶等色调染绿。
+            blitTile(t, img, sw, sh);
+            continue;
+        }
         const Tint& tint = kTileTint[t];
         std::vector<uint8_t> tinted = img;
         for (size_t i = 0; i + 3 < tinted.size(); i += 4)
@@ -629,7 +656,6 @@ Atlas buildAtlas(const std::string& dir) {
                 float v = tinted[i + c] * (&tint.r)[c];
                 tinted[i + c] = (uint8_t)(v > 255.0f ? 255.0f : v);
             }
-        int sw = src[t].sw, sh = src[t].sh;
         // 动画条：只取首帧（高 = 宽的整倍数）
         if (sh != sw && sh > sw && (sh % sw) == 0) sh = sw;
         blitTile(t, tinted, sw, sh);

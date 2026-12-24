@@ -1,7 +1,7 @@
 ﻿# pack_7z.ps1 - 用官方 7-Zip SFX 模块打包 Opencraft 一键安装包
 # 用法: powershell -File tools\pack_7z.ps1 [-BuildDir build] [-OutDir releases] [-Optional]
 # 产物: releases\Opencraft-Installer.exe = [7z.sfx][配置][7z 压缩包]
-# 注意: 不打包 assets/（遵守 Mojang EULA），玩家用 extract_assets.exe 自己提取贴图
+# 注意: 不打包 assets/（遵守 Mojang EULA），玩家首次启动 opencraft.exe 会提示提取原版资源
 #       -Optional 供自动打包使用：缺 7-Zip 或构建产物时只警告，不让构建失败
 
 param(
@@ -32,17 +32,12 @@ $null = Require-File $sfxModule '把 7-Zip 解压到仓库根目录（需要 7z.
 $null = Require-File $sevenZipExe '把 7-Zip 解压到仓库根目录'
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
-# 资源提取工具：优先 build/，兼容放在仓库根目录的旧产物
-$extract = Join-Path $build 'extract_assets.exe'
-if (!(Test-Path $extract)) { $extract = Join-Path $root 'extract_assets.exe' }
-
 # 1) 准备载荷到 build\sfxstage\Opencraft\
 $stage = Join-Path $build 'sfxstage'
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 $appDir = Join-Path $stage 'Opencraft'
 New-Item -ItemType Directory -Force -Path (Join-Path $appDir 'shaders') | Out-Null
 Copy-Item (Require-File (Join-Path $build 'opencraft.exe') '先执行 cmake --build build') (Join-Path $appDir 'opencraft.exe') -Force
-Copy-Item (Require-File $extract '先执行 cmake --build build（会一并构建 extract_assets.exe）') (Join-Path $appDir 'extract_assets.exe') -Force
 Copy-Item (Join-Path $root 'README-INSTALL.txt') (Join-Path $appDir 'README-INSTALL.txt') -Force
 Copy-Item (Join-Path $root 'version.txt') (Join-Path $appDir 'version.txt') -Force
 Get-ChildItem (Join-Path $build 'shaders') -Filter '*.spv' | ForEach-Object {
@@ -72,6 +67,12 @@ if (Test-Path $angleWin7) {
     Get-ChildItem $angleWin7 -File | ForEach-Object {
         Copy-Item $_.FullName (Join-Path $appDir "angle-win7\$($_.Name)") -Force
     }
+}
+
+# 运行库 DLL：构建目录根部由 CMake 自动放进来的 MinGW 运行库（见
+# tools\copy_mingw_runtime.ps1），以后 exe 新增依赖也会自动随包。ANGLE 上面已经复制。
+Get-ChildItem $build -Filter '*.dll' -File -ErrorAction SilentlyContinue | ForEach-Object {
+    Copy-Item $_.FullName (Join-Path $appDir $_.Name) -Force
 }
 
 # 2) 打 7z 压缩包（带 Opencraft\ 前缀，解压后自动落进子目录）

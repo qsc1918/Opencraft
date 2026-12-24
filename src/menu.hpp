@@ -16,6 +16,7 @@ enum class Menuscreen {
     Options,
     VideoSettings,
     Pause,
+    AssetMissing,   // 首次启动缺关键资源时的提取提示
 };
 
 // renderMenu() 返回的按钮 id。
@@ -33,6 +34,8 @@ enum {
     MENU_RENDERDIST = 10,
     MENU_GPU = 11,
     MENU_TEXSHARP = 12,
+    MENU_EXTRACT_ASSETS = 13,
+    MENU_SKIP_ASSETS = 14,
     MENU_SAVEANDTITLE = 200,
     MENU_SAVE_FIRST = 100,
     MENU_DELETE_FIRST = 500,
@@ -53,6 +56,9 @@ struct MenuData {
     int gpuIndex = -1;
     int gpuActive = -1;
     int saveCount = 0;
+    int missingAssetCount = 0;
+    std::string missingAssets;   // 缺失资源摘要（AssetMissing 界面显示）
+    std::string assetStatus;     // 提取结果/提示文案
 };
 
 // 菜单先在 CPU 画布上画成一张 RGBA 图，再作为全屏四边形绘制。
@@ -60,6 +66,8 @@ struct MenuData {
 class Menu {
 public:
     bool init(VkCtx& ctx, Window& win, const std::string& assetDir);
+    // 重新读取贴图与字体（提取完原版资源后调用，无需重启）。
+    bool ReloadAssets(const std::string& assetDir);
     void shutdown(VkCtx& ctx);
 
     // 渲染指定界面，返回本帧点击的按钮 id（未点击为 MENU_NONE）

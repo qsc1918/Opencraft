@@ -4,6 +4,7 @@
 #include "gfx_shim.hpp"
 #include "window.hpp"
 #include "png.hpp"
+#include "missing_tex.hpp"
 #include "version.hpp"
 #include <algorithm>
 #include <cmath>
@@ -66,11 +67,9 @@ void Slice9(std::vector<uint8_t>& canvas, int cw, int ch,
 } // namespace
 
 bool Menu::init(VkCtx& ctx, Window& win, const std::string& assetDir) {
-    if (!LoadTextures(assetDir)) return false;
-    if (!font_.Load(assetDir + "/font/pixel.png", assetDir + "/font/pixel.fnt")) {
-        fprintf(stderr, "[menu] pixel font load failed\n");
-        return false;
-    }
+    // 资源缺失不再让启动失败：关键贴图缺失时用黑紫缺失纹理兜底，
+    // 字体缺原版用开源像素字体兜底，启动流程会单独弹出提取提示。
+    ReloadAssets(assetDir);
     EnsureCanvas(win.width(), win.height());
     CreateMenuTexture(ctx);
 
@@ -148,17 +147,32 @@ bool Menu::init(VkCtx& ctx, Window& win, const std::string& assetDir) {
     return true;
 }
 
+bool Menu::ReloadAssets(const std::string& assetDir) {
+    LoadTextures(assetDir);
+    // 原版字体优先；没提取到原版资源或原版缺字时由开源像素字体兜底。
+    bool vanilla_ok = font_.LoadVanilla(assetDir + "/font/vanilla");
+    bool fallback_ok = font_.Load(assetDir + "/font/pixel.png", assetDir + "/font/pixel.fnt");
+    if (!vanilla_ok)
+        fprintf(stderr, "[menu] 未找到原版字体，使用开源像素字体\n");
+    if (!fallback_ok)
+        fprintf(stderr, "[menu] 开源像素字体加载失败: %s/font/pixel.fnt\n", assetDir.c_str());
+    return vanilla_ok || fallback_ok;
+}
+
 bool Menu::LoadTextures(const std::string& assetDir) {
     auto load = [&](const std::string& rel, std::vector<uint8_t>& out, int& w, int& h) {
-        return loadPNG((assetDir + "/" + rel).c_str(), out, w, h);
+        if (loadPNG((assetDir + "/" + rel).c_str(), out, w, h) && !out.empty()) return true;
+        fprintf(stderr, "[menu] 缺少资源 %s，使用原版缺失纹理兜底\n", rel.c_str());
+        FillMissingTexture(out, w, h);
+        return false;
     };
     load("block/dirt.png", dirtRGBA_, dirtW_, dirtH_);
-    if (!load("gui/button.png", btnRGBA_, btnW_, btnH_)) return false;
-    if (!load("gui/button_highlighted.png", btnHiRGBA_, btnW_, btnH_)) return false;
-    if (!load("gui/text_field.png", fieldRGBA_, fieldW_, fieldH_)) return false;
-    if (!load("gui/slider.png", sliderRGBA_, sliderW_, sliderH_)) return false;
-    if (!load("gui/slider_handle.png", handleRGBA_, handleW_, handleH_)) return false;
-    if (!load("gui/slider_handle_highlighted.png", handleHiRGBA_, handleW_, handleH_)) return false;
+    load("gui/button.png", btnRGBA_, btnW_, btnH_);
+    load("gui/button_highlighted.png", btnHiRGBA_, btnW_, btnH_);
+    load("gui/text_field.png", fieldRGBA_, fieldW_, fieldH_);
+    load("gui/slider.png", sliderRGBA_, sliderW_, sliderH_);
+    load("gui/slider_handle.png", handleRGBA_, handleW_, handleH_);
+    load("gui/slider_handle_highlighted.png", handleHiRGBA_, handleW_, handleH_);
     return true;
 }
 
@@ -327,6 +341,21 @@ void Menu::RenderCanvas(Menuscreen screen, const MenuData& data, float cx, float
         float bw = 400, bh = 40, bx = (w - bw) / 2;
         addBtn(MENU_SAVEANDTITLE, bx, 230, bw, bh, "保存并返回标题屏幕");
         addBtn(MENU_OPTIONS, bx, 290, bw, bh, "选项");
+    } else if (screen == Menuscreen::AssetMissing) {
+        float bw = 440, bh = 40, bx = (w - bw) / 2;
+        // 缺失纹理背景棋盘格对比强，垫一层半透明黑底保证提示文字可读。
+        FillRect(canvas_, canvasW_, canvasH_, (int)(w / 2 - 390), 58, 780, 396, 0, 0, 0, 176);
+        drawText("缺少资源", 0, 86, 0xFFFFFFFF, true, w);
+        std::string list = data.missingAssets.empty()
+                               ? ("共 " + std::to_string(data.missingAssetCount) + " 项")
+                               : data.missingAssets;
+        drawText(list, 0, 132, 0xFFE0E0E0, true, w, 1);
+        drawText("请选择 Minecraft 游戏 jar 读取原版资源。", 0, 168, 0xFFFFFFFF, true, w);
+        drawText("取消或使用黑紫缺失贴图。", 0, 204, 0xFFFFFFFF, true, w);
+        if (!data.assetStatus.empty())
+            drawText(data.assetStatus, 0, 258, 0xFFFFE08A, true, w, 1);
+        addBtn(MENU_EXTRACT_ASSETS, bx, 320, bw, bh, "读取原版资源");
+        addBtn(MENU_SKIP_ASSETS, bx, 380, bw, bh, "取消（使用缺失贴图）");
     }
 }
 

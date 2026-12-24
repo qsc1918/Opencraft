@@ -187,6 +187,13 @@ uint32_t readBE32(const uint8_t* p) {
 
 } // 匿名命名空间
 
+bool inflateRaw(const uint8_t* src, size_t n, std::vector<uint8_t>& out, size_t maxOut) {
+    out.clear();
+    // 已知解压大小时预留，避免旧机器上反复搬移大缓冲。
+    if (maxOut > 0 && maxOut <= 64ull * 1024 * 1024) out.reserve(maxOut);
+    return inflate(src, n, out, maxOut);
+}
+
 bool loadPNG(const char* path, std::vector<uint8_t>& rgba, int& w, int& h) {
     w = h = 0;
     rgba.clear();
